@@ -3602,12 +3602,22 @@ class DynamicRouter:
         ones fall idle under light load and their cards are reclaimed; slot order
         is also the primary-first order of the idle reclaim, and the order the
         hosts pin their guaranteed cards in.  When every one has that many, the
-        least-connections choice.  Never past what an instance admits at once: a
-        request waiting at a full gate while another instance is idle helps nobody."""
+        least-connections choice.
+
+        An instance that takes images goes before one that does not, so the only
+        one an image can use stays warm on text traffic.  Never past what an
+        instance admits at once (a request waiting at a full gate while another
+        instance is idle helps nobody), nor past the busy scale-out threshold,
+        which every instance has to reach."""
         if PACK_REQUESTS > 0:
-            for b in sorted(backends, key=lambda b: b.slot.slot_id):
+            ceiling = PACK_REQUESTS
+            if SCALE_OUT_BUSY_REQUESTS > 0:
+                ceiling = min(ceiling, SCALE_OUT_BUSY_REQUESTS)
+            order = sorted(backends, key=lambda b: (getattr(b, "vision", None) is False,
+                                                    b.slot.slot_id))
+            for b in order:
                 gate = getattr(b, "_gate", None)
-                limit = min(PACK_REQUESTS, gate.capacity) if gate is not None else PACK_REQUESTS
+                limit = min(ceiling, gate.capacity) if gate is not None else ceiling
                 if b._active_requests < limit:
                     return b
         return self._least_loaded(backends)

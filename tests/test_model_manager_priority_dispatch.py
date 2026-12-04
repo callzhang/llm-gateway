@@ -54,5 +54,16 @@ class PackedDispatchTests(unittest.TestCase):
         self.assertIs(backends[1], _pick(backends, pack=9))
 
 
+    def test_never_past_the_busy_scale_out_threshold(self):
+        backends = _backends(3, 0)
+        with patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
+            self.assertIs(backends[1], _pick(backends, pack=4))
+
+    def test_the_instance_images_need_goes_first(self):
+        backends = _backends(0, 0, slots=[0, 1])
+        backends[0].vision, backends[1].vision = False, True   # VISION_GPU_IDS=1
+        self.assertIs(backends[1], _pick(backends))
+
+
 if __name__ == "__main__":
     unittest.main()
