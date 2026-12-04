@@ -189,6 +189,12 @@ ASR_OVERFLOW_MIN_SECONDS = float(os.environ.get("ASR_OVERFLOW_MIN_SECONDS", "300
 # Extra replicas (a model running on >1 slot) idle out faster than the primary so
 # a borrowed slot is returned to its evicted model promptly (asymmetric scale-in).
 REPLICA_IDLE_TIMEOUT = int(os.environ.get("REPLICA_IDLE_TIMEOUT", "120"))
+# New requests fill the lowest slot up to this many in flight before the next one
+# gets any (docs/priority-dispatch.md).  Spreading them evenly kept every replica
+# a little busy: on 2026-12-03 five A100 replicas split ~15 requests a minute and
+# none was ever idle the REPLICA_IDLE_TIMEOUT it takes to give its card back.
+# Above this on every instance, least-connections.  0 spreads them as before.
+PACK_REQUESTS = int(os.environ.get("PACK_REQUESTS", "2"))
 # A replica also has to see the model QUIET — no queued request on any instance
 # — for this long before it is reclaimed.  Its own idleness is not enough:
 # least-connections gives the replica the lighter share, so it can fall idle
@@ -419,18 +425,24 @@ def _parse_guaranteed_uuids(spec: str, table: dict[str, int]) -> frozenset[str]:
     return uuids
 
 
-def _load_guaranteed_uuids() -> frozenset[str]:
+def _load_guaranteed() -> "tuple[frozenset[str], frozenset[int]]":
+    """The guaranteed UUIDs, checked against this host, and their nvidia-smi
+    indices at startup, from one query.  The indices only order dispatch, which
+    runs on the event loop and must not shell out; clearing a card still asks
+    for its UUID each time (``_guaranteed_uuid``)."""
     spec = os.environ.get("GUARANTEED_GPU_UUIDS", "").strip()
     if not spec:
-        return frozenset()
+        return frozenset(), frozenset()
     out = subprocess.run(
         ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
         capture_output=True, text=True, timeout=10, check=True,
     ).stdout
-    return _parse_guaranteed_uuids(spec, _parse_gpu_uuid_table(out))
+    table = _parse_gpu_uuid_table(out)
+    uuids = _parse_guaranteed_uuids(spec, table)
+    return uuids, frozenset(table[u] for u in uuids)
 
 
-GUARANTEED_GPU_UUIDS: frozenset[str] = _load_guaranteed_uuids()
+GUARANTEED_GPU_UUIDS, GUARANTEED_GPU_INDICES = _load_guaranteed()
 
 
 def _gpu_uuid(gpu_id: int) -> "str | None":
@@ -693,6 +705,39 @@ def _cmdline_option(args: list[str], option: str) -> str | None:
     if index + 1 >= len(args):
         return None
     return args[index + 1]
+
+
+def _engine_model_len(pid: int | None) -> int | None:
+    """The --max-model-len (vLLM) or --context-length (SGLang) an engine was
+    started with, read off its command line: the context window that instance actually takes (a tight card may
+    have forced a shorter one), or None when it cannot be read."""
+    if pid is None:
+        return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\x00")]
+    except OSError:
+        return None
+    for option in ("--max-model-len", "--context-length"):     # vLLM, SGLang
+        value = _parse_model_len(_cmdline_option(args, option))
+        if value is not None:
+            return value
+    return None
+
+
+def _parse_model_len(value: str | None) -> int | None:
+    """vLLM's lengths: digits, or with a unit, k/m/g decimal and K/M/G binary
+    (``128K`` is 131072, ``1k`` is 1000), possibly fractional (``25.6k``)."""
+    if not value:
+        return None
+    units = {"k": 10**3, "m": 10**6, "g": 10**9, "K": 2**10, "M": 2**20, "G": 2**30}
+    scale = units.get(value[-1], 1)
+    number = value[:-1] if value[-1] in units else value
+    try:
+        result = float(number) * scale
+    except ValueError:
+        return None
+    return int(result) if result > 0 else None
 
 
 def _adopted_vllm_matches_config(
@@ -1676,6 +1721,9 @@ class GpuBackend:
         # the spawn once with the reduced length so the model still comes up
         # (at shorter context) instead of failing outright.  None = use default.
         self._max_model_len_override: int | None = None
+        # The context window the running engine takes, read off its command line
+        # once it is ready; None when unknown.  Orders dispatch (_window_of).
+        self._window: int | None = None
         # Consecutive upstream 5xx seen while proxying to this backend; reset on
         # any non-5xx response.  Drives self-heal recycle (see _forward).
         self._consecutive_5xx = 0
@@ -2330,6 +2378,9 @@ class GpuBackend:
                             f"(slot {self.slot.slot_id} GPU={self.gpu_id})"
                         )
                         self._ready = True
+                        # The run scripts exec the engine: its command line is
+                        # the spawned process's, read without asking the port.
+                        self._window = _engine_model_len(spawn_pid)
                         # Idle counts from readiness, not from claim/spawn —
                         # otherwise a ~60s cold start eats half a replica's
                         # 120s idle allowance before it can serve anything.
@@ -2848,7 +2899,11 @@ def _extract_task_id(parsed_body: dict | None, headers) -> str | None:
 def _sticky_slot_for(parsed_body: dict | None, headers) -> tuple[int | None, str]:
     """Resolve the preferred slot for this request via x-task-id.
     Returns (slot_id | None, reason)."""
-    task_id = _extract_task_id(parsed_body, headers)
+    return _bound_slot(_extract_task_id(parsed_body, headers))
+
+
+def _bound_slot(task_id: str | None) -> tuple[int | None, str]:
+    """The slot ``task_id`` is bound to while the binding is fresh."""
     if task_id and (bound := _task_affinity.get(task_id)) is not None:
         slot_id, last_request = bound
         if time.monotonic() - last_request <= STICKY_IDLE_TTL:
@@ -3592,6 +3647,123 @@ class DynamicRouter:
                 slot.backend = None
 
     def _pick(self, backends: list[GpuBackend]) -> GpuBackend:
+        """The lowest slot with fewer than PACK_REQUESTS in flight, so the higher
+        ones fall idle under light load and their cards are reclaimed; slot order
+        is also the primary-first order of the idle reclaim, and the order the
+        hosts pin their guaranteed cards in.  When every one has that many, the
+        least-connections choice.
+
+        Where only some instances take images, one of those with nothing in
+        flight comes first: an image can use no other, and text traffic keeps it
+        warm without taking the room images need.  Never past what an instance
+        admits at once (a request waiting at a full gate while another instance
+        is idle helps nobody), nor past the busy scale-out threshold, which every
+        instance has to reach."""
+        if PACK_REQUESTS > 0:
+            # Only among the instances with the longest context window: a
+            # request is fitted to the model's window, not an instance's, so
+            # one started shorter (a tight card) may refuse it.  Those get work
+            # only once every widest one is at its gate.
+            widest = max(self._window_of(b) for b in backends)
+            pool = [b for b in backends if self._window_of(b) == widest]
+            mixed = any(getattr(b, "vision", None) is False for b in pool)
+
+            def keeps_room(b: GpuBackend) -> bool:
+                return mixed and getattr(b, "vision", None) is not False
+
+            # One image instance, the first in the best tier, is kept warm by
+            # text while idle; the others take text in the normal order.
+            top = min(self._card_tier(b) for b in pool)
+            warm = [b for b in pool if keeps_room(b) and self._card_tier(b) == top]
+            if warm:
+                first = min(warm, key=lambda b: b.slot.slot_id)
+                if first._active_requests == 0:
+                    return first
+            # Guaranteed cards before shared ones; within each, text first to
+            # the instances images cannot use.
+            order = sorted(pool, key=lambda b: (
+                self._card_tier(b), keeps_room(b), b.slot.slot_id))
+            for b in order:
+                if b._active_requests < self._pack_limit(b):
+                    return b
+            # Past the packing limit, still the widest while one admits the
+            # request at once; the shorter ones only once they are all full.
+            if len(pool) < len(backends):
+                open_ = [b for b in pool if b._active_requests < self._gate_capacity(b)]
+                if open_:
+                    return self._least_loaded(open_)
+        return self._least_loaded(backends)
+
+    def _rebind_target(self, bound: GpuBackend,
+                       backends: list[GpuBackend]) -> "GpuBackend | None":
+        """Where a bound task's turn goes instead, or None to stay.  Moves only
+        past the busy threshold (or a full gate) on the bound instance, and only
+        to one that admits the turn at once: two fewer in flight evens the load
+        as least-connections would; one fewer moves only when the turn brings
+        that instance to the busy threshold too (3+2 becomes 3+3, which the busy
+        scale-out counts; left alone it comes back as 4+2).  Never to one started
+        with a shorter context window.  Of those, guaranteed cards first, then
+        the least loaded."""
+        if PACK_REQUESTS <= 0:
+            return None
+        gate = getattr(bound, "_gate", None)
+        threshold = SCALE_OUT_BUSY_REQUESTS if SCALE_OUT_BUSY_REQUESTS > 0 else None
+        if gate is not None:
+            threshold = min(threshold or gate.capacity, gate.capacity)
+        load = getattr(bound, "_active_requests", 0)
+        if threshold is None or load < threshold:
+            return None
+
+        def eligible(b: GpuBackend) -> bool:
+            other = getattr(b, "_active_requests", 0)
+            b_gate = getattr(b, "_gate", None)
+            if b_gate is not None and other >= b_gate.capacity:
+                return False                  # the turn would wait there
+            mine, theirs = self._window_of(bound), self._window_of(b)
+            if theirs < mine or (theirs < 0) != (mine < 0):
+                return False                  # a turn the bound one took may not fit
+            return other <= load - 2 or other + 1 == threshold
+
+        targets = [b for b in backends if b is not bound and eligible(b)]
+        if not targets:
+            return None
+        # Guaranteed cards first, so a burst does not leave a task on a shared one.
+        return min(targets, key=lambda b: (
+            self._card_tier(b), getattr(b, "_active_requests", 0), b.slot.slot_id))
+
+    @staticmethod
+    def _gate_capacity(b: GpuBackend) -> float:
+        gate = getattr(b, "_gate", None)
+        return float("inf") if gate is None else gate.capacity
+
+    @staticmethod
+    def _window_of(b: GpuBackend) -> float:
+        """The instance's context window: as read off its engine, else the
+        reduced one it was started with.  Unknown counts as the shortest, so it
+        is never taken as room for a request another instance could take."""
+        window = getattr(b, "_window", None)
+        if window is None:
+            window = getattr(b, "_max_model_len_override", None)
+        return -1.0 if window is None else float(window)
+
+    @staticmethod
+    def _card_tier(b: GpuBackend) -> int:
+        """0 on a guaranteed card, 1 on a shared one: shared cards fill last,
+        so they are the ones the idle reclaim gives back."""
+        gpu_id = getattr(getattr(b, "slot", None), "gpu_id", None)
+        return 0 if gpu_id in GUARANTEED_GPU_INDICES else 1
+
+    @staticmethod
+    def _pack_limit(b: GpuBackend) -> int:
+        """In flight on ``b`` before the next instance gets new requests."""
+        limit = PACK_REQUESTS
+        if SCALE_OUT_BUSY_REQUESTS > 0:
+            limit = min(limit, SCALE_OUT_BUSY_REQUESTS)
+        gate = getattr(b, "_gate", None)
+        return min(limit, gate.capacity) if gate is not None else limit
+
+    @staticmethod
+    def _least_loaded(backends: list[GpuBackend]) -> GpuBackend:
         """Least-connections: route to the backend with fewest in-flight requests.
 
         Round-robin doesn't account for queue depth — a backend that started
@@ -4010,6 +4182,12 @@ class DynamicRouter:
                     body=json.dumps({"error": {"message": str(exc), "type": "startup_failed"}}),
                 )
 
+            # Read the binding again here: another turn of the same task may have
+            # moved it while this one was being fitted or waiting for a start.
+            # By the id taken before fitting, which may drop the messages it
+            # came from.
+            if task_id:
+                sticky_slot, _sticky_reason = _bound_slot(task_id)
             sticky_backend: GpuBackend | None = None
             if sticky_slot is not None:
                 sticky_backend = next(
@@ -4049,10 +4227,23 @@ class DynamicRouter:
                         "instances here ahead of this one; send it to the other region.",
                         "queue_overflow",
                     )
-            if sticky_backend is not None:
+            # Packing binds new tasks to the same slot, and they can come back
+            # all at once: past the busy threshold there, the least-loaded slot
+            # that admits the turn at once takes it, and the task moves with it.  Decided after
+            # overflow, which judges the slot the task is bound to.
+            moved_to = (self._rebind_target(sticky_backend, backends)
+                        if sticky_backend is not None and config.request_kind == "chat"
+                        else None)
+            if moved_to is not None:
+                backend = moved_to
+            elif sticky_backend is not None:
                 backend = sticky_backend
-            else:
+            elif config.request_kind == "chat":
                 backend = self._pick(backends)
+            else:
+                # Speech decodes one request at a time per instance (Code2Wav
+                # concurrency 1 in configs/qwen3_tts.yaml): spread it.
+                backend = self._least_loaded(backends)
                 # Scale-out is decided by the background saturation monitor based
                 # on vLLM's sustained real queue — not triggered per request here.
 
@@ -4069,7 +4260,8 @@ class DynamicRouter:
                     f"instructions_chars={instructions_chars})"
                 )
             elif task_id:
-                hit_status = "hit" if sticky_backend is not None else "fresh"
+                hit_status = ("fresh" if sticky_backend is None
+                              else "hit" if backend is sticky_backend else "moved")
                 retry_note = "" if attempt == 0 else f" (retry {attempt})"
                 self.log.info(
                     f"Sticky chat/completions: task_id={task_id} {hit_status} → slot {backend.slot.slot_id} "
@@ -4143,7 +4335,7 @@ class DynamicRouter:
                 backends = await self._get_or_start(model_name)
             except (GPUBusyError, RuntimeError) as exc:
                 raise EngineError(str(exc)) from exc
-            return await self._pick(backends).transcribe_chunk(
+            return await self._least_loaded(backends).transcribe_chunk(
                 pcm16_wav(chunk.samples), upload.language)
 
         async def cpu(chunk) -> str:
@@ -4393,6 +4585,7 @@ class DynamicRouter:
         b = self._make_backend(model_name, slot, served_name=served_name)
         await b.start()                # init session + idle watchdog
         b._adopted_pid = pid
+        b._window = _engine_model_len(pid)
         b._ready       = True
         slot.backend   = b
         self.log.info(
