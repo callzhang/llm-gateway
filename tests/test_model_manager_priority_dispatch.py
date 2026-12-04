@@ -113,6 +113,29 @@ class PackedDispatchTests(unittest.TestCase):
                 patch.object(mm, "GUARANTEED_GPU_UUIDS", frozenset({"u"})):
             _pick(backends)
 
+    def test_a_moved_task_goes_to_a_guaranteed_card_before_a_shared_one(self):
+        router = mm.DynamicRouter([], {})
+        backends = _backends(3, 1, 1, 0, 0, slots=range(5))
+        for b, gpu in zip(backends, [0, 1, 2, 3, 7]):
+            b.slot.gpu_id = gpu
+        with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3), \
+                patch.object(mm, "GUARANTEED_GPU_INDICES", frozenset({0, 1, 2})):
+            self.assertIs(backends[1], router._rebind_target(backends[0], backends))
+
+    def test_a_moved_task_never_goes_to_a_shorter_window(self):
+        router = mm.DynamicRouter([], {})
+        backends = _backends(3, 0)
+        backends[1]._max_model_len_override = 65536
+        with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
+            self.assertIsNone(router._rebind_target(backends[0], backends))
+            backends[0]._max_model_len_override = 65536
+            self.assertIs(backends[1], router._rebind_target(backends[0], backends))
+
+    def test_only_one_image_instance_is_kept_warm_by_text(self):
+        backends = _backends(1, 0, 0, slots=[0, 1, 2])
+        backends[0].vision, backends[1].vision, backends[2].vision = True, True, False
+        self.assertIs(backends[2], _pick(backends))
+
     def test_a_bound_task_moves_past_the_busy_threshold_to_a_slot_with_room(self):
         router = mm.DynamicRouter([], {})
         backends = _backends(3, 0)

@@ -425,38 +425,24 @@ def _parse_guaranteed_uuids(spec: str, table: dict[str, int]) -> frozenset[str]:
     return uuids
 
 
-def _load_guaranteed_uuids() -> frozenset[str]:
+def _load_guaranteed() -> "tuple[frozenset[str], frozenset[int]]":
+    """The guaranteed UUIDs, checked against this host, and their nvidia-smi
+    indices at startup, from one query.  The indices only order dispatch, which
+    runs on the event loop and must not shell out; clearing a card still asks
+    for its UUID each time (``_guaranteed_uuid``)."""
     spec = os.environ.get("GUARANTEED_GPU_UUIDS", "").strip()
     if not spec:
-        return frozenset()
+        return frozenset(), frozenset()
     out = subprocess.run(
         ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
         capture_output=True, text=True, timeout=10, check=True,
     ).stdout
-    return _parse_guaranteed_uuids(spec, _parse_gpu_uuid_table(out))
+    table = _parse_gpu_uuid_table(out)
+    uuids = _parse_guaranteed_uuids(spec, table)
+    return uuids, frozenset(table[u] for u in uuids)
 
 
-GUARANTEED_GPU_UUIDS: frozenset[str] = _load_guaranteed_uuids()
-
-
-def _load_guaranteed_indices() -> frozenset[int]:
-    """nvidia-smi indices of the guaranteed cards at startup.  Only orders
-    dispatch, which runs on the event loop and must not shell out; clearing a
-    card still asks for its UUID each time (``_guaranteed_uuid``)."""
-    if not GUARANTEED_GPU_UUIDS:
-        return frozenset()
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=10, check=True,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return frozenset()
-    return frozenset(i for u, i in _parse_gpu_uuid_table(out).items()
-                     if u in GUARANTEED_GPU_UUIDS)
-
-
-GUARANTEED_GPU_INDICES: frozenset[int] = _load_guaranteed_indices()
+GUARANTEED_GPU_UUIDS, GUARANTEED_GPU_INDICES = _load_guaranteed()
 
 
 def _gpu_uuid(gpu_id: int) -> "str | None":
@@ -3636,11 +3622,14 @@ class DynamicRouter:
             def keeps_room(b: GpuBackend) -> bool:
                 return mixed and getattr(b, "vision", None) is not False
 
+            # One image instance, the first in the best tier, is kept warm by
+            # text while idle; the others take text in the normal order.
             top = min(self._card_tier(b) for b in backends)
-            for b in sorted(backends, key=lambda b: b.slot.slot_id):
-                if (keeps_room(b) and b._active_requests == 0
-                        and self._card_tier(b) == top):
-                    return b
+            warm = [b for b in backends if keeps_room(b) and self._card_tier(b) == top]
+            if warm:
+                first = min(warm, key=lambda b: b.slot.slot_id)
+                if first._active_requests == 0:
+                    return first
             # Guaranteed cards before shared ones; within each, text first to
             # the instances images cannot use.
             order = sorted(backends, key=lambda b: (
@@ -3657,8 +3646,9 @@ class DynamicRouter:
         to one that admits the turn at once: two fewer in flight evens the load
         as least-connections would; one fewer moves only when the turn brings
         that instance to the busy threshold too (3+2 becomes 3+3, which the busy
-        scale-out counts; left alone it comes back as 4+2).  Of those, the least
-        loaded."""
+        scale-out counts; left alone it comes back as 4+2).  Never to one started
+        with a shorter context window.  Of those, guaranteed cards first, then
+        the least loaded."""
         if PACK_REQUESTS <= 0:
             return None
         gate = getattr(bound, "_gate", None)
@@ -3669,15 +3659,25 @@ class DynamicRouter:
         if threshold is None or load < threshold:
             return None
 
+        def window(b: GpuBackend) -> float:
+            reduced = getattr(b, "_max_model_len_override", None)
+            return float("inf") if reduced is None else reduced
+
         def eligible(b: GpuBackend) -> bool:
             other = getattr(b, "_active_requests", 0)
             b_gate = getattr(b, "_gate", None)
             if b_gate is not None and other >= b_gate.capacity:
                 return False                  # the turn would wait there
+            if window(b) < window(bound):
+                return False                  # a turn the bound one took may not fit
             return other <= load - 2 or other + 1 == threshold
 
         targets = [b for b in backends if b is not bound and eligible(b)]
-        return self._least_loaded(targets) if targets else None
+        if not targets:
+            return None
+        # Guaranteed cards first, so a burst does not leave a task on a shared one.
+        return min(targets, key=lambda b: (
+            self._card_tier(b), getattr(b, "_active_requests", 0), b.slot.slot_id))
 
     @staticmethod
     def _card_tier(b: GpuBackend) -> int:
