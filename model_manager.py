@@ -3627,16 +3627,19 @@ class DynamicRouter:
 
     def _sticky_too_busy(self, bound: GpuBackend, backends: list[GpuBackend]) -> bool:
         """The bound instance is past the busy threshold (or its gate is full)
-        while another is still under its packing limit."""
+        while another has at least two fewer in flight: moving the turn then
+        evens the load as least-connections would, without bouncing a task
+        between instances that differ by one."""
         if PACK_REQUESTS <= 0:
             return False
         gate = getattr(bound, "_gate", None)
         threshold = SCALE_OUT_BUSY_REQUESTS if SCALE_OUT_BUSY_REQUESTS > 0 else None
         if gate is not None:
             threshold = min(threshold or gate.capacity, gate.capacity)
-        if threshold is None or getattr(bound, "_active_requests", 0) < threshold:
+        load = getattr(bound, "_active_requests", 0)
+        if threshold is None or load < threshold:
             return False
-        return any(b is not bound and getattr(b, "_active_requests", 0) < self._pack_limit(b)
+        return any(b is not bound and getattr(b, "_active_requests", 0) <= load - 2
                    for b in backends)
 
     @staticmethod

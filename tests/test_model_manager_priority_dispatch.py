@@ -78,8 +78,10 @@ class PackedDispatchTests(unittest.TestCase):
             self.assertTrue(router._sticky_too_busy(backends[0], backends))
             under = _backends(2, 0)
             self.assertFalse(router._sticky_too_busy(under[0], under))     # not past it yet
-            full = _backends(3, 2)
-            self.assertFalse(router._sticky_too_busy(full[0], full))       # nobody has room
+            even = _backends(3, 2)
+            self.assertFalse(router._sticky_too_busy(even[0], even))       # one apart: stay
+            heavy = _backends(10, 2)
+            self.assertTrue(router._sticky_too_busy(heavy[0], heavy))      # past packing too
         with patch.object(mm, "PACK_REQUESTS", 0):
             self.assertFalse(router._sticky_too_busy(backends[0], backends))   # rollback
 
