@@ -77,37 +77,55 @@ class PackedDispatchTests(unittest.TestCase):
         for b, gpu in zip(backends, [0, 1, 2, 3, 7]):
             b.slot.gpu_id = gpu
             b.vision = gpu == 1
-        with patch.object(mm, "_guaranteed_uuid", lambda g: "u" if g in (0, 1, 2) else None):
+        with patch.object(mm, "GUARANTEED_GPU_INDICES", frozenset({0, 1, 2})):
             self.assertIs(backends[1], _pick(backends))
 
     def test_an_idle_image_instance_on_a_shared_card_is_not_warmed_first(self):
         backends = _backends(0, 0, slots=[0, 1])
         backends[0].slot.gpu_id, backends[1].slot.gpu_id = 0, 1
         backends[0].vision, backends[1].vision = False, True
-        with patch.object(mm, "_guaranteed_uuid", lambda g: "u" if g == 0 else None):
+        with patch.object(mm, "GUARANTEED_GPU_INDICES", frozenset({0})):
             self.assertIs(backends[0], _pick(backends))
 
     def test_one_fewer_moves_when_it_brings_the_other_to_the_threshold(self):
         router = mm.DynamicRouter([], {})
         backends = _backends(3, 2)
         with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
-            self.assertTrue(router._sticky_too_busy(backends[0], backends))
+            self.assertIsNotNone(router._rebind_target(backends[0], backends))
             short = _backends(4, 3)      # already at the threshold: stays
-            self.assertFalse(router._sticky_too_busy(short[0], short))
+            self.assertIsNone(router._rebind_target(short[0], short))
+
+    def test_a_bound_task_moves_only_where_the_turn_is_admitted_at_once(self):
+        router = mm.DynamicRouter([], {})
+        backends = _backends(11, 9, 8)
+        for b in backends:
+            b._gate = SimpleNamespace(capacity=8)
+        with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
+            self.assertIsNone(router._rebind_target(backends[0], backends))   # all full: stay
+            backends[2]._active_requests = 7
+            self.assertIs(backends[2], router._rebind_target(backends[0], backends))
+
+    def test_dispatch_never_asks_nvidia_smi(self):
+        backends = _backends(2, 0, slots=[0, 1])
+        for b, gpu in zip(backends, [0, 1]):
+            b.slot.gpu_id = gpu
+        with patch.object(mm.subprocess, "run", side_effect=AssertionError("shelled out")), \
+                patch.object(mm, "GUARANTEED_GPU_UUIDS", frozenset({"u"})):
+            _pick(backends)
 
     def test_a_bound_task_moves_past_the_busy_threshold_to_a_slot_with_room(self):
         router = mm.DynamicRouter([], {})
         backends = _backends(3, 0)
         with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
-            self.assertTrue(router._sticky_too_busy(backends[0], backends))
+            self.assertIsNotNone(router._rebind_target(backends[0], backends))
             under = _backends(2, 0)
-            self.assertFalse(router._sticky_too_busy(under[0], under))     # not past it yet
+            self.assertIsNone(router._rebind_target(under[0], under))     # not past it yet
             even = _backends(4, 3)
-            self.assertFalse(router._sticky_too_busy(even[0], even))       # one apart, both busy: stay
+            self.assertIsNone(router._rebind_target(even[0], even))       # one apart, both busy: stay
             heavy = _backends(10, 2)
-            self.assertTrue(router._sticky_too_busy(heavy[0], heavy))      # past packing too
+            self.assertIsNotNone(router._rebind_target(heavy[0], heavy))      # past packing too
         with patch.object(mm, "PACK_REQUESTS", 0):
-            self.assertFalse(router._sticky_too_busy(backends[0], backends))   # rollback
+            self.assertIsNone(router._rebind_target(backends[0], backends))   # rollback
 
 
 if __name__ == "__main__":

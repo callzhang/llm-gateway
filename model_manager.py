@@ -439,6 +439,26 @@ def _load_guaranteed_uuids() -> frozenset[str]:
 GUARANTEED_GPU_UUIDS: frozenset[str] = _load_guaranteed_uuids()
 
 
+def _load_guaranteed_indices() -> frozenset[int]:
+    """nvidia-smi indices of the guaranteed cards at startup.  Only orders
+    dispatch, which runs on the event loop and must not shell out; clearing a
+    card still asks for its UUID each time (``_guaranteed_uuid``)."""
+    if not GUARANTEED_GPU_UUIDS:
+        return frozenset()
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    return frozenset(i for u, i in _parse_gpu_uuid_table(out).items()
+                     if u in GUARANTEED_GPU_UUIDS)
+
+
+GUARANTEED_GPU_INDICES: frozenset[int] = _load_guaranteed_indices()
+
+
 def _gpu_uuid(gpu_id: int) -> "str | None":
     """UUID of the card nvidia-smi calls gpu_id right now.  Asked every time:
     indices shift when a card appears or disappears (the A100 gained one without
@@ -3630,34 +3650,41 @@ class DynamicRouter:
                     return b
         return self._least_loaded(backends)
 
-    def _sticky_too_busy(self, bound: GpuBackend, backends: list[GpuBackend]) -> bool:
-        """The bound instance is past the busy threshold (or its gate is full)
-        while another has at least two fewer in flight: moving the turn then
-        evens the load as least-connections would, without bouncing a task
-        between instances that differ by one."""
+    def _rebind_target(self, bound: GpuBackend,
+                       backends: list[GpuBackend]) -> "GpuBackend | None":
+        """Where a bound task's turn goes instead, or None to stay.  Moves only
+        past the busy threshold (or a full gate) on the bound instance, and only
+        to one that admits the turn at once: two fewer in flight evens the load
+        as least-connections would; one fewer moves only when the turn brings
+        that instance to the busy threshold too (3+2 becomes 3+3, which the busy
+        scale-out counts; left alone it comes back as 4+2).  Of those, the least
+        loaded."""
         if PACK_REQUESTS <= 0:
-            return False
+            return None
         gate = getattr(bound, "_gate", None)
         threshold = SCALE_OUT_BUSY_REQUESTS if SCALE_OUT_BUSY_REQUESTS > 0 else None
         if gate is not None:
             threshold = min(threshold or gate.capacity, gate.capacity)
         load = getattr(bound, "_active_requests", 0)
         if threshold is None or load < threshold:
-            return False
-        # Two fewer evens the load; one fewer moves only when the turn brings
-        # that instance to the busy threshold too (3+2 becomes 3+3, which the
-        # busy scale-out counts; left alone it comes back as 4+2).
-        return any(b is not bound
-                   and (getattr(b, "_active_requests", 0) <= load - 2
-                        or getattr(b, "_active_requests", 0) + 1 == threshold)
-                   for b in backends)
+            return None
+
+        def eligible(b: GpuBackend) -> bool:
+            other = getattr(b, "_active_requests", 0)
+            b_gate = getattr(b, "_gate", None)
+            if b_gate is not None and other >= b_gate.capacity:
+                return False                  # the turn would wait there
+            return other <= load - 2 or other + 1 == threshold
+
+        targets = [b for b in backends if b is not bound and eligible(b)]
+        return self._least_loaded(targets) if targets else None
 
     @staticmethod
     def _card_tier(b: GpuBackend) -> int:
         """0 on a guaranteed card, 1 on a shared one: shared cards fill last,
         so they are the ones the idle reclaim gives back."""
         gpu_id = getattr(getattr(b, "slot", None), "gpu_id", None)
-        return 0 if gpu_id is not None and _guaranteed_uuid(gpu_id) else 1
+        return 0 if gpu_id in GUARANTEED_GPU_INDICES else 1
 
     @staticmethod
     def _pack_limit(b: GpuBackend) -> int:
@@ -4128,13 +4155,14 @@ class DynamicRouter:
                         "queue_overflow",
                     )
             # Packing binds new tasks to the same slot, and they can come back
-            # all at once: past the busy threshold there, the least-loaded other
-            # slot takes the turn, and the task moves with it.  Decided after
+            # all at once: past the busy threshold there, the least-loaded slot
+            # that admits the turn at once takes it, and the task moves with it.  Decided after
             # overflow, which judges the slot the task is bound to.
-            if (sticky_backend is not None and config.request_kind == "chat"
-                    and self._sticky_too_busy(sticky_backend, backends)):
-                backend = self._least_loaded(
-                    [b for b in backends if b is not sticky_backend])
+            moved_to = (self._rebind_target(sticky_backend, backends)
+                        if sticky_backend is not None and config.request_kind == "chat"
+                        else None)
+            if moved_to is not None:
+                backend = moved_to
             elif sticky_backend is not None:
                 backend = sticky_backend
             elif config.request_kind == "chat":
