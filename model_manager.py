@@ -3626,20 +3626,6 @@ class DynamicRouter:
         gate = getattr(b, "_gate", None)
         return min(limit, gate.capacity) if gate is not None else limit
 
-    def _busy(self, running: list[GpuBackend]) -> bool:
-        """Every instance as loaded as the busy scale-out threshold.  Requests
-        are packed, and finish in any order, so the load can sit at 4+2 where
-        it spread to 3+3: that counts too.  An instance below its packing limit
-        would take the next request itself, so the model is not busy then."""
-        if SCALE_OUT_BUSY_REQUESTS <= 0 or not running:
-            return False
-        if PACK_REQUESTS <= 0:
-            return all(b._active_requests >= SCALE_OUT_BUSY_REQUESTS for b in running)
-        return (
-            sum(b._active_requests for b in running) >= SCALE_OUT_BUSY_REQUESTS * len(running)
-            and all(b._active_requests >= self._pack_limit(b) for b in running)
-        )
-
     @staticmethod
     def _least_loaded(backends: list[GpuBackend]) -> GpuBackend:
         """Least-connections: route to the backend with fewest in-flight requests.
@@ -3704,7 +3690,9 @@ class DynamicRouter:
                         continue
                     waiting = sum(depths)
                     self._queue_waiting[model_name] = waiting
-                    busy = self._busy(running)
+                    busy = SCALE_OUT_BUSY_REQUESTS > 0 and all(
+                        b._active_requests >= SCALE_OUT_BUSY_REQUESTS for b in running
+                    )
                     # Stamp model-wide backlog on EVERY sample, including while
                     # scaled out — scale-in reads this to avoid reclaiming a
                     # replica during a lull between bursts.

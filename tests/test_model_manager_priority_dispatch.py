@@ -64,16 +64,5 @@ class PackedDispatchTests(unittest.TestCase):
         backends[0].vision, backends[1].vision = False, True   # VISION_GPU_IDS=1
         self.assertIs(backends[1], _pick(backends))
 
-    def test_a_skew_left_by_finished_requests_still_counts_as_busy(self):
-        router = mm.DynamicRouter([], {})
-        with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
-            self.assertTrue(router._busy(_backends(4, 2)))     # 7 arrived, one on slot 0 done
-            self.assertFalse(router._busy(_backends(6, 0)))    # slot 1 would take the next one
-            self.assertFalse(router._busy(_backends(3, 2)))
-        with patch.object(mm, "PACK_REQUESTS", 0), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
-            self.assertFalse(router._busy(_backends(4, 2)))    # as before when spreading
-            self.assertTrue(router._busy(_backends(3, 3)))
-
-
 if __name__ == "__main__":
     unittest.main()
