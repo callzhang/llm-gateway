@@ -160,6 +160,14 @@ class PackedDispatchTests(unittest.TestCase):
         with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
             self.assertIsNone(router._rebind_target(backends[0], backends))
 
+    def test_window_lengths_with_units_are_read_as_vllm_reads_them(self):
+        self.assertEqual(131072, mm._parse_model_len("128K"))
+        self.assertEqual(128000, mm._parse_model_len("128k"))
+        self.assertEqual(65536, mm._parse_model_len("65536"))
+        self.assertEqual(25600, mm._parse_model_len("25.6k"))
+        self.assertIsNone(mm._parse_model_len("auto"))
+        self.assertIsNone(mm._parse_model_len(None))
+
     def test_the_window_is_read_off_the_engine_command_line(self):
         import io
         cmd = b"\x00".join([b"python", b"-m", b"vllm", b"--max-model-len", b"65536", b""])

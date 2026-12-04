@@ -719,10 +719,25 @@ def _engine_model_len(pid: int | None) -> int | None:
     except OSError:
         return None
     for option in ("--max-model-len", "--context-length"):     # vLLM, SGLang
-        value = _cmdline_option(args, option)
-        if value is not None and value.isdigit():
-            return int(value)
+        value = _parse_model_len(_cmdline_option(args, option))
+        if value is not None:
+            return value
     return None
+
+
+def _parse_model_len(value: str | None) -> int | None:
+    """vLLM's lengths: digits, or with a unit, k/m/g decimal and K/M/G binary
+    (``128K`` is 131072, ``1k`` is 1000), possibly fractional (``25.6k``)."""
+    if not value:
+        return None
+    units = {"k": 10**3, "m": 10**6, "g": 10**9, "K": 2**10, "M": 2**20, "G": 2**30}
+    scale = units.get(value[-1], 1)
+    number = value[:-1] if value[-1] in units else value
+    try:
+        result = float(number) * scale
+    except ValueError:
+        return None
+    return int(result) if result > 0 else None
 
 
 def _adopted_vllm_matches_config(
