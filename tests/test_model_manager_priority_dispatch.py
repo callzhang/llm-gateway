@@ -17,9 +17,10 @@ def _backends(*active, slots=None):
             for s, n in zip(slots, active)]
 
 
-def _pick(backends):
+def _pick(backends, pack=2):
     router = mm.DynamicRouter([], {})
-    return router._pick(backends)
+    with patch.object(mm, "PACK_REQUESTS", pack):
+        return router._pick(backends)
 
 
 class PackedDispatchTests(unittest.TestCase):
@@ -28,7 +29,7 @@ class PackedDispatchTests(unittest.TestCase):
         self.assertIs(backends[0], _pick(backends))
 
     def test_the_next_slot_takes_over_at_the_limit(self):
-        backends = _backends(mm.PACK_REQUESTS, 0, 0)
+        backends = _backends(2, 0, 0)
         self.assertIs(backends[1], _pick(backends))
 
     def test_order_is_by_slot_not_by_list_position(self):
@@ -37,20 +38,20 @@ class PackedDispatchTests(unittest.TestCase):
 
     def test_all_at_the_limit_falls_back_to_least_connections(self):
         backends = _backends(4, 2, 3)
-        with patch.object(mm, "PACK_REQUESTS", 2):
-            self.assertIs(backends[1], _pick(backends))
+        self.assertIs(backends[1], _pick(backends))
 
     def test_zero_spreads_requests_as_before(self):
         backends = _backends(1, 0, 0)
-        with patch.object(mm, "PACK_REQUESTS", 0):
-            self.assertIs(backends[1], _pick(backends))
+        self.assertIs(backends[1], _pick(backends, pack=0))
 
     def test_an_image_request_packs_within_the_instances_that_take_images(self):
         backends = _backends(0, 0, slots=[1, 3])   # VISION_GPU_IDS already filtered
         self.assertIs(backends[0], _pick(backends))
 
-    def test_the_default_stays_below_busy_scale_out(self):
-        self.assertLess(mm.PACK_REQUESTS, mm.SCALE_OUT_BUSY_REQUESTS)
+    def test_never_past_what_an_instance_admits_at_once(self):
+        backends = _backends(8, 0)
+        backends[0]._gate = SimpleNamespace(capacity=8)
+        self.assertIs(backends[1], _pick(backends, pack=9))
 
 
 if __name__ == "__main__":

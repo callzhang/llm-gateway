@@ -90,7 +90,7 @@ flowchart TD
 
 ## 实施和验证
 
-1. 改 `DynamicRouter._pick()`，加 `PACK_REQUESTS`。语音转写（ASR）仍用最少连接。
+1. 改 `DynamicRouter._pick()`，加 `PACK_REQUESTS`，不超过实例的闸门容量。只用于 chat 请求；语音合成（每实例一次只解码一个）和语音转写仍用最少连接。
 2. 单元测试：顺序、阈值、全部达到后的回退、`PACK_REQUESTS=0` 与现状一致、图片请求只在视觉实例内选择。
 3. `codex review` 通过后合并。
 4. 先部署 gpu4，再部署 A100。重启 model_manager 会接管正在运行的引擎，不触发冷启动。

@@ -3602,10 +3602,13 @@ class DynamicRouter:
         ones fall idle under light load and their cards are reclaimed; slot order
         is also the primary-first order of the idle reclaim, and the order the
         hosts pin their guaranteed cards in.  When every one has that many, the
-        least-connections choice."""
+        least-connections choice.  Never past what an instance admits at once: a
+        request waiting at a full gate while another instance is idle helps nobody."""
         if PACK_REQUESTS > 0:
             for b in sorted(backends, key=lambda b: b.slot.slot_id):
-                if b._active_requests < PACK_REQUESTS:
+                gate = getattr(b, "_gate", None)
+                limit = min(PACK_REQUESTS, gate.capacity) if gate is not None else PACK_REQUESTS
+                if b._active_requests < limit:
                     return b
         return self._least_loaded(backends)
 
@@ -4070,8 +4073,12 @@ class DynamicRouter:
                     )
             if sticky_backend is not None:
                 backend = sticky_backend
-            else:
+            elif config.request_kind == "chat":
                 backend = self._pick(backends)
+            else:
+                # Speech decodes one request at a time per instance (Code2Wav
+                # concurrency 1 in configs/qwen3_tts.yaml): spread it.
+                backend = self._least_loaded(backends)
                 # Scale-out is decided by the background saturation monitor based
                 # on vLLM's sustained real queue — not triggered per request here.
 

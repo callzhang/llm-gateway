@@ -188,7 +188,7 @@ GPUs. Only one spawn is in flight per model: while a replica is still starting t
 Extra replicas (every one but the lowest slot) shed after `REPLICA_IDLE_TIMEOUT` once the model has
 been quiet for `REPLICA_QUIET_BEFORE_RECLAIM`.
 
-New requests without a task binding go to the lowest slot with fewer than `PACK_REQUESTS` (default 2)
+New chat requests without a task binding go to the lowest slot with fewer than `PACK_REQUESTS` (default 2)
 in flight, and to the least-loaded instance once every one has that many. Under light load the higher
 slots get nothing, fall idle and are reclaimed as above; spreading requests evenly kept every replica a
 little busy, so none was. `PACK_REQUESTS=0` spreads them evenly. See `docs/priority-dispatch.md`.
