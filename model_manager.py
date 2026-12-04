@@ -708,8 +708,8 @@ def _cmdline_option(args: list[str], option: str) -> str | None:
 
 
 def _engine_model_len(pid: int | None) -> int | None:
-    """The --max-model-len an engine was started with, read off its command
-    line: the context window that instance actually takes (a tight card may
+    """The --max-model-len (vLLM) or --context-length (SGLang) an engine was
+    started with, read off its command line: the context window that instance actually takes (a tight card may
     have forced a shorter one), or None when it cannot be read."""
     if pid is None:
         return None
@@ -718,8 +718,11 @@ def _engine_model_len(pid: int | None) -> int | None:
             args = [a.decode(errors="replace") for a in f.read().split(b"\x00")]
     except OSError:
         return None
-    value = _cmdline_option(args, "--max-model-len")
-    return int(value) if value is not None and value.isdigit() else None
+    for option in ("--max-model-len", "--context-length"):     # vLLM, SGLang
+        value = _cmdline_option(args, option)
+        if value is not None and value.isdigit():
+            return int(value)
+    return None
 
 
 def _adopted_vllm_matches_config(
@@ -2360,7 +2363,9 @@ class GpuBackend:
                             f"(slot {self.slot.slot_id} GPU={self.gpu_id})"
                         )
                         self._ready = True
-                        self._window = _engine_model_len(_find_pid_on_port(self.vllm_port))
+                        # The run scripts exec the engine: its command line is
+                        # the spawned process's, read without asking the port.
+                        self._window = _engine_model_len(spawn_pid)
                         # Idle counts from readiness, not from claim/spawn —
                         # otherwise a ~60s cold start eats half a replica's
                         # 120s idle allowance before it can serve anything.
@@ -3643,7 +3648,7 @@ class DynamicRouter:
             # Only among the instances with the longest context window: a
             # request is fitted to the model's window, not an instance's, so
             # one started shorter (a tight card) may refuse it.  Those get work
-            # from the least-connections fallback, as before packing.
+            # only once every widest one is at its gate.
             widest = max(self._window_of(b) for b in backends)
             pool = [b for b in backends if self._window_of(b) == widest]
             mixed = any(getattr(b, "vision", None) is False for b in pool)
@@ -3666,6 +3671,12 @@ class DynamicRouter:
             for b in order:
                 if b._active_requests < self._pack_limit(b):
                     return b
+            # Past the packing limit, still the widest while one admits the
+            # request at once; the shorter ones only once they are all full.
+            if len(pool) < len(backends):
+                open_ = [b for b in pool if b._active_requests < self._gate_capacity(b)]
+                if open_:
+                    return self._least_loaded(open_)
         return self._least_loaded(backends)
 
     def _rebind_target(self, bound: GpuBackend,
@@ -3693,7 +3704,8 @@ class DynamicRouter:
             b_gate = getattr(b, "_gate", None)
             if b_gate is not None and other >= b_gate.capacity:
                 return False                  # the turn would wait there
-            if self._window_of(b) < self._window_of(bound):
+            mine, theirs = self._window_of(bound), self._window_of(b)
+            if theirs < mine or (theirs < 0) != (mine < 0):
                 return False                  # a turn the bound one took may not fit
             return other <= load - 2 or other + 1 == threshold
 
@@ -3705,13 +3717,19 @@ class DynamicRouter:
             self._card_tier(b), getattr(b, "_active_requests", 0), b.slot.slot_id))
 
     @staticmethod
+    def _gate_capacity(b: GpuBackend) -> float:
+        gate = getattr(b, "_gate", None)
+        return float("inf") if gate is None else gate.capacity
+
+    @staticmethod
     def _window_of(b: GpuBackend) -> float:
         """The instance's context window: as read off its engine, else the
-        reduced one it was started with, else unknown (taken as the longest)."""
+        reduced one it was started with.  Unknown counts as the shortest, so it
+        is never taken as room for a request another instance could take."""
         window = getattr(b, "_window", None)
         if window is None:
             window = getattr(b, "_max_model_len_override", None)
-        return float("inf") if window is None else float(window)
+        return -1.0 if window is None else float(window)
 
     @staticmethod
     def _card_tier(b: GpuBackend) -> int:

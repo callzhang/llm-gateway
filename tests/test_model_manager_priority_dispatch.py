@@ -125,7 +125,7 @@ class PackedDispatchTests(unittest.TestCase):
     def test_a_moved_task_never_goes_to_a_shorter_window(self):
         router = mm.DynamicRouter([], {})
         backends = _backends(3, 0)
-        backends[1]._window = 65536
+        backends[0]._window, backends[1]._window = 131072, 65536
         with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
             self.assertIsNone(router._rebind_target(backends[0], backends))
             backends[0]._window = 65536
@@ -140,8 +140,18 @@ class PackedDispatchTests(unittest.TestCase):
         backends = _backends(1, 0, slots=[0, 1])
         backends[0]._window, backends[1]._window = 32768, 49152
         self.assertIs(backends[1], _pick(backends))
-        backends[1]._active_requests = 2                  # widest full: least-connections
+        backends[1]._active_requests = 2                  # past packing: still the widest
+        backends[1]._gate = SimpleNamespace(capacity=8)
+        self.assertIs(backends[1], _pick(backends))
+        backends[1]._active_requests = 8                  # widest at its gate: the shorter one
         self.assertIs(backends[0], _pick(backends))
+
+    def test_an_unknown_window_is_never_room_for_a_moved_task(self):
+        router = mm.DynamicRouter([], {})
+        backends = _backends(3, 0)
+        backends[0]._window = 131072                      # backends[1] unreadable
+        with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
+            self.assertIsNone(router._rebind_target(backends[0], backends))
 
     def test_an_adopted_engine_at_an_older_window_is_not_a_move_target(self):
         router = mm.DynamicRouter([], {})
@@ -160,6 +170,9 @@ class PackedDispatchTests(unittest.TestCase):
         with patch("builtins.open", fake_open):
             self.assertEqual(65536, mm._engine_model_len(123))
         self.assertIsNone(mm._engine_model_len(None))
+        cmd = cmd.replace(b"--max-model-len", b"--context-length")    # SGLang
+        with patch("builtins.open", fake_open):
+            self.assertEqual(65536, mm._engine_model_len(123))
 
     def test_a_bound_task_moves_past_the_busy_threshold_to_a_slot_with_room(self):
         router = mm.DynamicRouter([], {})
