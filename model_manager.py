@@ -189,6 +189,12 @@ ASR_OVERFLOW_MIN_SECONDS = float(os.environ.get("ASR_OVERFLOW_MIN_SECONDS", "300
 # Extra replicas (a model running on >1 slot) idle out faster than the primary so
 # a borrowed slot is returned to its evicted model promptly (asymmetric scale-in).
 REPLICA_IDLE_TIMEOUT = int(os.environ.get("REPLICA_IDLE_TIMEOUT", "120"))
+# New requests fill the lowest slot up to this many in flight before the next one
+# gets any (docs/priority-dispatch.md).  Spreading them evenly kept every replica
+# a little busy: on 2026-12-03 five A100 replicas split ~15 requests a minute and
+# none was ever idle the REPLICA_IDLE_TIMEOUT it takes to give its card back.
+# Above this on every instance, least-connections.  0 spreads them as before.
+PACK_REQUESTS = int(os.environ.get("PACK_REQUESTS", "2"))
 # A replica also has to see the model QUIET — no queued request on any instance
 # — for this long before it is reclaimed.  Its own idleness is not enough:
 # least-connections gives the replica the lighter share, so it can fall idle
@@ -3592,6 +3598,19 @@ class DynamicRouter:
                 slot.backend = None
 
     def _pick(self, backends: list[GpuBackend]) -> GpuBackend:
+        """The lowest slot with fewer than PACK_REQUESTS in flight, so the higher
+        ones fall idle under light load and their cards are reclaimed; slot order
+        is also the primary-first order of the idle reclaim, and the order the
+        hosts pin their guaranteed cards in.  When every one has that many, the
+        least-connections choice."""
+        if PACK_REQUESTS > 0:
+            for b in sorted(backends, key=lambda b: b.slot.slot_id):
+                if b._active_requests < PACK_REQUESTS:
+                    return b
+        return self._least_loaded(backends)
+
+    @staticmethod
+    def _least_loaded(backends: list[GpuBackend]) -> GpuBackend:
         """Least-connections: route to the backend with fewest in-flight requests.
 
         Round-robin doesn't account for queue depth — a backend that started
@@ -4143,7 +4162,7 @@ class DynamicRouter:
                 backends = await self._get_or_start(model_name)
             except (GPUBusyError, RuntimeError) as exc:
                 raise EngineError(str(exc)) from exc
-            return await self._pick(backends).transcribe_chunk(
+            return await self._least_loaded(backends).transcribe_chunk(
                 pcm16_wav(chunk.samples), upload.language)
 
         async def cpu(chunk) -> str:

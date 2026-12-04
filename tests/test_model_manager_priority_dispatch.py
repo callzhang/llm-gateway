@@ -1,0 +1,57 @@
+"""New requests fill the lowest slot first, so the others can fall idle.
+
+On 2026-12-03 five A100 replicas split about 15 requests a minute evenly; none was
+ever idle long enough to be reclaimed, so shared cards 3 and 7 stayed taken.
+"""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import model_manager as mm
+
+
+def _backends(*active, slots=None):
+    slots = slots or range(len(active))
+    return [SimpleNamespace(slot=SimpleNamespace(slot_id=s), _active_requests=n)
+            for s, n in zip(slots, active)]
+
+
+def _pick(backends):
+    router = mm.DynamicRouter([], {})
+    return router._pick(backends)
+
+
+class PackedDispatchTests(unittest.TestCase):
+    def test_light_load_stays_on_the_lowest_slot(self):
+        backends = _backends(1, 0, 0)
+        self.assertIs(backends[0], _pick(backends))
+
+    def test_the_next_slot_takes_over_at_the_limit(self):
+        backends = _backends(mm.PACK_REQUESTS, 0, 0)
+        self.assertIs(backends[1], _pick(backends))
+
+    def test_order_is_by_slot_not_by_list_position(self):
+        backends = _backends(0, 0, slots=[7, 3])
+        self.assertIs(backends[1], _pick(backends))
+
+    def test_all_at_the_limit_falls_back_to_least_connections(self):
+        backends = _backends(4, 2, 3)
+        with patch.object(mm, "PACK_REQUESTS", 2):
+            self.assertIs(backends[1], _pick(backends))
+
+    def test_zero_spreads_requests_as_before(self):
+        backends = _backends(1, 0, 0)
+        with patch.object(mm, "PACK_REQUESTS", 0):
+            self.assertIs(backends[1], _pick(backends))
+
+    def test_an_image_request_packs_within_the_instances_that_take_images(self):
+        backends = _backends(0, 0, slots=[1, 3])   # VISION_GPU_IDS already filtered
+        self.assertIs(backends[0], _pick(backends))
+
+    def test_the_default_stays_below_busy_scale_out(self):
+        self.assertLess(mm.PACK_REQUESTS, mm.SCALE_OUT_BUSY_REQUESTS)
+
+
+if __name__ == "__main__":
+    unittest.main()

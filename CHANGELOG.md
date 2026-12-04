@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Changed
+- New requests fill the lowest slot up to `PACK_REQUESTS` (2) in flight before the next one gets any, so
+  under light load the higher replicas fall idle and give their cards back. Spread evenly, five A100
+  replicas sharing ~15 requests a minute never did.
 - An image request the receiving region cannot serve (a web URL on the inline-only A100, or its vision GPU taken)
   is now served by the other region instead of failing. Images still do not queue-overflow.
 

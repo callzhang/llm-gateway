@@ -188,6 +188,11 @@ GPUs. Only one spawn is in flight per model: while a replica is still starting t
 Extra replicas (every one but the lowest slot) shed after `REPLICA_IDLE_TIMEOUT` once the model has
 been quiet for `REPLICA_QUIET_BEFORE_RECLAIM`.
 
+New requests without a task binding go to the lowest slot with fewer than `PACK_REQUESTS` (default 2)
+in flight, and to the least-loaded instance once every one has that many. Under light load the higher
+slots get nothing, fall idle and are reclaimed as above; spreading requests evenly kept every replica a
+little busy, so none was. `PACK_REQUESTS=0` spreads them evenly. See `docs/priority-dispatch.md`.
+
 A slot can also be overloaded with an empty queue: vLLM admits every request and serves each one
 slowly. When every running replica has at least `SCALE_OUT_BUSY_REQUESTS` (default 3) requests in
 flight, the model also accrues at `1/SCALE_OUT_BUSY_SUSTAIN` per second (default 120s), in the same
@@ -627,6 +632,7 @@ The SGLang engine prints its start arguments; `sglang_plugins/friday_redact_keys
 | `WAKE_TIMEOUT` | `300` | Max seconds to wait for vLLM to become healthy |
 | `HEALTH_POLL`  | `2.0` | Seconds between `/health` polls during startup |
 | `LISTEN_PORT`  | `8002` | Port model_manager listens on |
+| `PACK_REQUESTS` | `2` | In flight per instance before the next slot gets new requests; `0` spreads them evenly |
 
 ## Monitoring
 
