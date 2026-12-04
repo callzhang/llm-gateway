@@ -125,10 +125,10 @@ class PackedDispatchTests(unittest.TestCase):
     def test_a_moved_task_never_goes_to_a_shorter_window(self):
         router = mm.DynamicRouter([], {})
         backends = _backends(3, 0)
-        backends[1]._max_model_len_override = 65536
+        backends[1]._window = 65536
         with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
             self.assertIsNone(router._rebind_target(backends[0], backends))
-            backends[0]._max_model_len_override = 65536
+            backends[0]._window = 65536
             self.assertIs(backends[1], router._rebind_target(backends[0], backends))
 
     def test_only_one_image_instance_is_kept_warm_by_text(self):
@@ -136,25 +136,30 @@ class PackedDispatchTests(unittest.TestCase):
         backends[0].vision, backends[1].vision, backends[2].vision = True, True, False
         self.assertIs(backends[2], _pick(backends))
 
-    def test_an_instance_with_a_shorter_window_takes_new_requests_last(self):
+    def test_new_requests_pack_only_on_the_widest_window(self):
         backends = _backends(1, 0, slots=[0, 1])
-        backends[0]._max_model_len_override = 65536
+        backends[0]._window, backends[1]._window = 32768, 49152
         self.assertIs(backends[1], _pick(backends))
+        backends[1]._active_requests = 2                  # widest full: least-connections
+        self.assertIs(backends[0], _pick(backends))
 
-    def test_adoption_reads_a_reduced_window_from_the_command_line(self):
-        cmd = b"\x00".join([b"python", b"-m", b"vllm", b"--max-model-len", b"40960", b""])
+    def test_an_adopted_engine_at_an_older_window_is_not_a_move_target(self):
+        router = mm.DynamicRouter([], {})
+        backends = _backends(3, 0)
+        backends[0]._window, backends[1]._window = 131072, 65536
+        with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
+            self.assertIsNone(router._rebind_target(backends[0], backends))
+
+    def test_the_window_is_read_off_the_engine_command_line(self):
+        import io
+        cmd = b"\x00".join([b"python", b"-m", b"vllm", b"--max-model-len", b"65536", b""])
         real_open = open
+
         def fake_open(path, *a, **k):
-            if path == "/proc/123/cmdline":
-                import io
-                return io.BytesIO(cmd)
-            return real_open(path, *a, **k)
+            return io.BytesIO(cmd) if path == "/proc/123/cmdline" else real_open(path, *a, **k)
         with patch("builtins.open", fake_open):
-            self.assertEqual(40960, mm._adopted_reduced_model_len(123, "qwen3.8-27b"))
-            self.assertIsNone(mm._adopted_reduced_model_len(123, "unknown-model"))
-        cmd = cmd.replace(b"40960", b"65536")
-        with patch("builtins.open", fake_open):
-            self.assertIsNone(mm._adopted_reduced_model_len(123, "qwen3.8-27b"))
+            self.assertEqual(65536, mm._engine_model_len(123))
+        self.assertIsNone(mm._engine_model_len(None))
 
     def test_a_bound_task_moves_past_the_busy_threshold_to_a_slot_with_room(self):
         router = mm.DynamicRouter([], {})
