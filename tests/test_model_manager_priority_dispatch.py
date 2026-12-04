@@ -66,5 +66,23 @@ class PackedDispatchTests(unittest.TestCase):
         backends[1]._active_requests = 1                       # keep its room for images
         self.assertIs(backends[0], _pick(backends))
 
+    def test_text_goes_to_a_text_instance_once_the_image_one_has_a_request(self):
+        backends = _backends(1, 0, slots=[0, 1])               # gpu4: images on slot 0
+        backends[0].vision, backends[1].vision = True, False
+        self.assertIs(backends[1], _pick(backends))
+
+    def test_a_bound_task_moves_past_the_busy_threshold_to_a_slot_with_room(self):
+        router = mm.DynamicRouter([], {})
+        backends = _backends(3, 0)
+        with patch.object(mm, "PACK_REQUESTS", 2), patch.object(mm, "SCALE_OUT_BUSY_REQUESTS", 3):
+            self.assertTrue(router._sticky_too_busy(backends[0], backends))
+            under = _backends(2, 0)
+            self.assertFalse(router._sticky_too_busy(under[0], under))     # not past it yet
+            full = _backends(3, 2)
+            self.assertFalse(router._sticky_too_busy(full[0], full))       # nobody has room
+        with patch.object(mm, "PACK_REQUESTS", 0):
+            self.assertFalse(router._sticky_too_busy(backends[0], backends))   # rollback
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -234,20 +234,28 @@ class OverflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, response.status)
         self.assertEqual([1], self.proxied)
 
-    # Packing binds new tasks to the same slot; a full one hands the next turn on.
-    async def test_a_task_bound_to_a_full_slot_goes_to_one_with_room(self):
-        self.backends[1]._gate = type("G", (), {"capacity": 8})()
-        self.backends[1]._active_requests = 8
-        self.backends[0]._active_requests = 0
-        response = await self._post_sticky_to_slot_1()
+    # Packing binds new tasks to the same slot; they can all come back at once.
+    async def test_a_task_bound_to_a_busy_slot_moves_to_one_with_room(self):
+        self.backends[1]._active_requests, self.backends[0]._active_requests = 3, 0
+        self.router._pick = mm.DynamicRouter._pick.__get__(self.router)
+        with patch.object(mm, "PACK_REQUESTS", 2):
+            response = await self._post_sticky_to_slot_1()
         self.assertEqual(200, response.status)
         self.assertEqual([0], self.proxied)
 
-    async def test_a_task_bound_to_a_slot_with_room_stays(self):
-        self.backends[1]._gate = type("G", (), {"capacity": 8})()
-        self.backends[1]._active_requests = 7
-        response = await self._post_sticky_to_slot_1()
+    async def test_with_packing_off_a_bound_task_stays(self):
+        self.backends[1]._active_requests, self.backends[0]._active_requests = 8, 0
+        with patch.object(mm, "PACK_REQUESTS", 0):
+            await self._post_sticky_to_slot_1()
         self.assertEqual([1], self.proxied)
+
+    async def test_overflow_still_judges_the_bound_slot(self):
+        self.router._queue_waiting[self.MODEL] = 50
+        self.backends[1]._active_requests, self.backends[0]._active_requests = 3, 0
+        self.backends[1].local_waiting = 0                     # nothing ahead of it there
+        with patch.object(mm, "PACK_REQUESTS", 2):
+            response = await self._post_sticky_to_slot_1()
+        self.assertEqual(200, response.status)
 
 
 class StickyAffinityExpiryTests(unittest.TestCase):

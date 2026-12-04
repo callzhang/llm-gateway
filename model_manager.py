@@ -3611,20 +3611,33 @@ class DynamicRouter:
         is idle helps nobody), nor past the busy scale-out threshold, which every
         instance has to reach."""
         if PACK_REQUESTS > 0:
-            visions = [b for b in backends if getattr(b, "vision", None) is not False]
-            if len(visions) < len(backends):
-                for b in sorted(visions, key=lambda b: b.slot.slot_id):
-                    if b._active_requests == 0:
-                        return b
+            mixed = any(getattr(b, "vision", None) is False for b in backends)
+
+            def keeps_room(b: GpuBackend) -> bool:
+                return mixed and getattr(b, "vision", None) is not False
+
             for b in sorted(backends, key=lambda b: b.slot.slot_id):
+                if keeps_room(b) and b._active_requests == 0:
+                    return b
+            # Text first to the instances images cannot use, then the others.
+            for b in sorted(backends, key=lambda b: (keeps_room(b), b.slot.slot_id)):
                 if b._active_requests < self._pack_limit(b):
                     return b
         return self._least_loaded(backends)
 
-    @staticmethod
-    def _gate_full(b: GpuBackend) -> bool:
-        gate = getattr(b, "_gate", None)
-        return gate is not None and b._active_requests >= gate.capacity
+    def _sticky_too_busy(self, bound: GpuBackend, backends: list[GpuBackend]) -> bool:
+        """The bound instance is past the busy threshold (or its gate is full)
+        while another is still under its packing limit."""
+        if PACK_REQUESTS <= 0:
+            return False
+        gate = getattr(bound, "_gate", None)
+        threshold = SCALE_OUT_BUSY_REQUESTS if SCALE_OUT_BUSY_REQUESTS > 0 else None
+        if gate is not None:
+            threshold = min(threshold or gate.capacity, gate.capacity)
+        if threshold is None or getattr(bound, "_active_requests", 0) < threshold:
+            return False
+        return any(b is not bound and getattr(b, "_active_requests", 0) < self._pack_limit(b)
+                   for b in backends)
 
     @staticmethod
     def _pack_limit(b: GpuBackend) -> int:
@@ -4060,12 +4073,6 @@ class DynamicRouter:
                 sticky_backend = next(
                     (b for b in backends if b.slot.slot_id == sticky_slot), None
                 )
-                # Its slot is full and another has room: waiting there costs
-                # more than computing the history again.  Packing binds new
-                # tasks to the same slot, so they can come back all at once.
-                if (sticky_backend is not None and self._gate_full(sticky_backend)
-                        and any(not self._gate_full(b) for b in backends)):
-                    sticky_backend = None
             # A sticky hit keeps its prefix cache local, unless its own slot is
             # already queueing: waiting behind the gate there costs more than
             # recomputing the history in the other region.  Only requests the gate
@@ -4100,6 +4107,13 @@ class DynamicRouter:
                         "instances here ahead of this one; send it to the other region.",
                         "queue_overflow",
                     )
+            # Packing binds new tasks to the same slot, and they can come back
+            # all at once: past the busy threshold there, a slot still under its
+            # packing limit takes the turn, and the task moves with it.  Decided
+            # after overflow, which judges the slot the task is bound to.
+            if (sticky_backend is not None and config.request_kind == "chat"
+                    and self._sticky_too_busy(sticky_backend, backends)):
+                sticky_backend = None
             if sticky_backend is not None:
                 backend = sticky_backend
             elif config.request_kind == "chat":
