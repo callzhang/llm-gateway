@@ -3604,18 +3604,27 @@ class DynamicRouter:
         hosts pin their guaranteed cards in.  When every one has that many, the
         least-connections choice.
 
-        An instance that takes images goes before one that does not, so the only
-        one an image can use stays warm on text traffic.  Never past what an
-        instance admits at once (a request waiting at a full gate while another
-        instance is idle helps nobody), nor past the busy scale-out threshold,
-        which every instance has to reach."""
+        Where only some instances take images, one of those with nothing in
+        flight comes first: an image can use no other, and text traffic keeps it
+        warm without taking the room images need.  Never past what an instance
+        admits at once (a request waiting at a full gate while another instance
+        is idle helps nobody), nor past the busy scale-out threshold, which every
+        instance has to reach."""
         if PACK_REQUESTS > 0:
-            order = sorted(backends, key=lambda b: (getattr(b, "vision", None) is False,
-                                                    b.slot.slot_id))
-            for b in order:
+            visions = [b for b in backends if getattr(b, "vision", None) is not False]
+            if len(visions) < len(backends):
+                for b in sorted(visions, key=lambda b: b.slot.slot_id):
+                    if b._active_requests == 0:
+                        return b
+            for b in sorted(backends, key=lambda b: b.slot.slot_id):
                 if b._active_requests < self._pack_limit(b):
                     return b
         return self._least_loaded(backends)
+
+    @staticmethod
+    def _gate_full(b: GpuBackend) -> bool:
+        gate = getattr(b, "_gate", None)
+        return gate is not None and b._active_requests >= gate.capacity
 
     @staticmethod
     def _pack_limit(b: GpuBackend) -> int:
@@ -4051,6 +4060,12 @@ class DynamicRouter:
                 sticky_backend = next(
                     (b for b in backends if b.slot.slot_id == sticky_slot), None
                 )
+                # Its slot is full and another has room: waiting there costs
+                # more than computing the history again.  Packing binds new
+                # tasks to the same slot, so they can come back all at once.
+                if (sticky_backend is not None and self._gate_full(sticky_backend)
+                        and any(not self._gate_full(b) for b in backends)):
+                    sticky_backend = None
             # A sticky hit keeps its prefix cache local, unless its own slot is
             # already queueing: waiting behind the gate there costs more than
             # recomputing the history in the other region.  Only requests the gate

@@ -234,6 +234,21 @@ class OverflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, response.status)
         self.assertEqual([1], self.proxied)
 
+    # Packing binds new tasks to the same slot; a full one hands the next turn on.
+    async def test_a_task_bound_to_a_full_slot_goes_to_one_with_room(self):
+        self.backends[1]._gate = type("G", (), {"capacity": 8})()
+        self.backends[1]._active_requests = 8
+        self.backends[0]._active_requests = 0
+        response = await self._post_sticky_to_slot_1()
+        self.assertEqual(200, response.status)
+        self.assertEqual([0], self.proxied)
+
+    async def test_a_task_bound_to_a_slot_with_room_stays(self):
+        self.backends[1]._gate = type("G", (), {"capacity": 8})()
+        self.backends[1]._active_requests = 7
+        response = await self._post_sticky_to_slot_1()
+        self.assertEqual([1], self.proxied)
+
 
 class StickyAffinityExpiryTests(unittest.TestCase):
     """A binding is only worth keeping while the prefix cache it protects may survive."""
