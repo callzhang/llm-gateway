@@ -23,8 +23,12 @@ Before a primary model (not a co-resident one such as ASR) spawns on a listed ca
 
 | Host | Cards (nvidia-smi index) | `GUARANTEED_GPU_UUIDS` |
 |---|---|---|
-| A100 (`a100-1`) | 1, 2, 3 | `GPU-233f80c8-31c4-b7d7-0c33-b827cc4a79ac,GPU-24af1ff5-eaa7-1d6f-318e-ad3907e93ede,GPU-47b1ec6d-2226-64be-614d-494520d05299` |
+| A100 (`a100-1`) | 0, 1, 2 | `GPU-58dbed99-e9c9-4847-92f9-9789a0b0f62a,GPU-233f80c8-31c4-b7d7-0c33-b827cc4a79ac,GPU-24af1ff5-eaa7-1d6f-318e-ad3907e93ede` |
 | gpu4 | 0 | `GPU-391cbb07-44a9-b69a-4b43-828f06a9063e` |
+
+Since 2026-12-03 the A100 pins the 27B to `0,1,2,3,7` (`MODEL_GPU_IDS` in
+`/etc/llm-model-manager-cn-27b-scaleout.env`): 0, 1 and 2 guaranteed, 3 and 7 shared with other users.
+The renumbering section below is the record of the 2026-11-28 deployment.
 
 ## GPU indices can move
 
