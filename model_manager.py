@@ -707,6 +707,23 @@ def _cmdline_option(args: list[str], option: str) -> str | None:
     return args[index + 1]
 
 
+def _adopted_reduced_model_len(pid: int, model_name: str) -> int | None:
+    """The --max-model-len an adopted engine was started with, when it is the
+    reduced one a tight card forced (below the model's default), else None:
+    the same thing ``_max_model_len_override`` records for an engine started
+    here, so dispatch knows that instance takes shorter requests."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\x00")]
+    except OSError:
+        return None
+    value = _cmdline_option(args, "--max-model-len")
+    default_len = MODEL_MAX_MODEL_LEN.get(model_name)
+    if value is None or not value.isdigit() or default_len is None:
+        return None
+    return int(value) if int(value) < default_len else None
+
+
 def _adopted_vllm_matches_config(
     pid: int,
     model_name: str,
@@ -2860,7 +2877,11 @@ def _extract_task_id(parsed_body: dict | None, headers) -> str | None:
 def _sticky_slot_for(parsed_body: dict | None, headers) -> tuple[int | None, str]:
     """Resolve the preferred slot for this request via x-task-id.
     Returns (slot_id | None, reason)."""
-    task_id = _extract_task_id(parsed_body, headers)
+    return _bound_slot(_extract_task_id(parsed_body, headers))
+
+
+def _bound_slot(task_id: str | None) -> tuple[int | None, str]:
+    """The slot ``task_id`` is bound to while the binding is fresh."""
     if task_id and (bound := _task_affinity.get(task_id)) is not None:
         slot_id, last_request = bound
         if time.monotonic() - last_request <= STICKY_IDLE_TTL:
@@ -3624,16 +3645,22 @@ class DynamicRouter:
 
             # One image instance, the first in the best tier, is kept warm by
             # text while idle; the others take text in the normal order.
+            def reduced(b: GpuBackend) -> bool:
+                return getattr(b, "_max_model_len_override", None) is not None
+
             top = min(self._card_tier(b) for b in backends)
-            warm = [b for b in backends if keeps_room(b) and self._card_tier(b) == top]
+            warm = [b for b in backends if keeps_room(b) and not reduced(b)
+                    and self._card_tier(b) == top]
             if warm:
                 first = min(warm, key=lambda b: b.slot.slot_id)
                 if first._active_requests == 0:
                     return first
-            # Guaranteed cards before shared ones; within each, text first to
-            # the instances images cannot use.
+            # An instance started with a shorter context window last (a long
+            # request it cannot take is fitted to the model's window, not its
+            # own); then guaranteed cards before shared ones; within each, text
+            # first to the instances images cannot use.
             order = sorted(backends, key=lambda b: (
-                self._card_tier(b), keeps_room(b), b.slot.slot_id))
+                reduced(b), self._card_tier(b), keeps_room(b), b.slot.slot_id))
             for b in order:
                 if b._active_requests < self._pack_limit(b):
                     return b
@@ -4115,6 +4142,12 @@ class DynamicRouter:
                     body=json.dumps({"error": {"message": str(exc), "type": "startup_failed"}}),
                 )
 
+            # Read the binding again here: another turn of the same task may have
+            # moved it while this one was being fitted or waiting for a start.
+            # By the id taken before fitting, which may drop the messages it
+            # came from.
+            if task_id:
+                sticky_slot, _sticky_reason = _bound_slot(task_id)
             sticky_backend: GpuBackend | None = None
             if sticky_slot is not None:
                 sticky_backend = next(
@@ -4512,6 +4545,7 @@ class DynamicRouter:
         b = self._make_backend(model_name, slot, served_name=served_name)
         await b.start()                # init session + idle watchdog
         b._adopted_pid = pid
+        b._max_model_len_override = _adopted_reduced_model_len(pid, model_name)
         b._ready       = True
         slot.backend   = b
         self.log.info(

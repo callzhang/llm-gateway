@@ -249,6 +249,21 @@ class OverflowTests(unittest.IsolatedAsyncioTestCase):
             await self._post_sticky_to_slot_1()
         self.assertEqual([1], self.proxied)
 
+    async def test_the_binding_is_read_again_just_before_dispatch(self):
+        mm._task_affinity.clear()
+        self.addCleanup(mm._task_affinity.clear)
+        mm._set_task_affinity("task-1", 0)
+
+        async def get_or_start(_model):
+            mm._set_task_affinity("task-1", 1)     # another turn moved the task meanwhile
+            return self.backends
+
+        self.router._get_or_start = get_or_start
+        response = await self._post({"x-task-id": "task-1"})
+        self.assertEqual(200, response.status)
+        self.assertEqual([1], self.proxied)
+        self.assertEqual(1, mm._task_affinity["task-1"][0])
+
     async def test_overflow_still_judges_the_bound_slot(self):
         self.router._queue_waiting[self.MODEL] = 50
         self.backends[1]._active_requests, self.backends[0]._active_requests = 3, 0

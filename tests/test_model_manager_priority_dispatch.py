@@ -136,6 +136,26 @@ class PackedDispatchTests(unittest.TestCase):
         backends[0].vision, backends[1].vision, backends[2].vision = True, True, False
         self.assertIs(backends[2], _pick(backends))
 
+    def test_an_instance_with_a_shorter_window_takes_new_requests_last(self):
+        backends = _backends(1, 0, slots=[0, 1])
+        backends[0]._max_model_len_override = 65536
+        self.assertIs(backends[1], _pick(backends))
+
+    def test_adoption_reads_a_reduced_window_from_the_command_line(self):
+        cmd = b"\x00".join([b"python", b"-m", b"vllm", b"--max-model-len", b"40960", b""])
+        real_open = open
+        def fake_open(path, *a, **k):
+            if path == "/proc/123/cmdline":
+                import io
+                return io.BytesIO(cmd)
+            return real_open(path, *a, **k)
+        with patch("builtins.open", fake_open):
+            self.assertEqual(40960, mm._adopted_reduced_model_len(123, "qwen3.8-27b"))
+            self.assertIsNone(mm._adopted_reduced_model_len(123, "unknown-model"))
+        cmd = cmd.replace(b"40960", b"65536")
+        with patch("builtins.open", fake_open):
+            self.assertIsNone(mm._adopted_reduced_model_len(123, "qwen3.8-27b"))
+
     def test_a_bound_task_moves_past_the_busy_threshold_to_a_slot_with_room(self):
         router = mm.DynamicRouter([], {})
         backends = _backends(3, 0)
