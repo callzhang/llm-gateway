@@ -3616,11 +3616,16 @@ class DynamicRouter:
             def keeps_room(b: GpuBackend) -> bool:
                 return mixed and getattr(b, "vision", None) is not False
 
+            top = min(self._card_tier(b) for b in backends)
             for b in sorted(backends, key=lambda b: b.slot.slot_id):
-                if keeps_room(b) and b._active_requests == 0:
+                if (keeps_room(b) and b._active_requests == 0
+                        and self._card_tier(b) == top):
                     return b
-            # Text first to the instances images cannot use, then the others.
-            for b in sorted(backends, key=lambda b: (keeps_room(b), b.slot.slot_id)):
+            # Guaranteed cards before shared ones; within each, text first to
+            # the instances images cannot use.
+            order = sorted(backends, key=lambda b: (
+                self._card_tier(b), keeps_room(b), b.slot.slot_id))
+            for b in order:
                 if b._active_requests < self._pack_limit(b):
                     return b
         return self._least_loaded(backends)
@@ -3639,8 +3644,20 @@ class DynamicRouter:
         load = getattr(bound, "_active_requests", 0)
         if threshold is None or load < threshold:
             return False
-        return any(b is not bound and getattr(b, "_active_requests", 0) <= load - 2
+        # Two fewer evens the load; one fewer moves only when the turn brings
+        # that instance to the busy threshold too (3+2 becomes 3+3, which the
+        # busy scale-out counts; left alone it comes back as 4+2).
+        return any(b is not bound
+                   and (getattr(b, "_active_requests", 0) <= load - 2
+                        or getattr(b, "_active_requests", 0) + 1 == threshold)
                    for b in backends)
+
+    @staticmethod
+    def _card_tier(b: GpuBackend) -> int:
+        """0 on a guaranteed card, 1 on a shared one: shared cards fill last,
+        so they are the ones the idle reclaim gives back."""
+        gpu_id = getattr(getattr(b, "slot", None), "gpu_id", None)
+        return 0 if gpu_id is not None and _guaranteed_uuid(gpu_id) else 1
 
     @staticmethod
     def _pack_limit(b: GpuBackend) -> int:
@@ -4111,13 +4128,14 @@ class DynamicRouter:
                         "queue_overflow",
                     )
             # Packing binds new tasks to the same slot, and they can come back
-            # all at once: past the busy threshold there, a slot still under its
-            # packing limit takes the turn, and the task moves with it.  Decided
-            # after overflow, which judges the slot the task is bound to.
+            # all at once: past the busy threshold there, the least-loaded other
+            # slot takes the turn, and the task moves with it.  Decided after
+            # overflow, which judges the slot the task is bound to.
             if (sticky_backend is not None and config.request_kind == "chat"
                     and self._sticky_too_busy(sticky_backend, backends)):
-                sticky_backend = None
-            if sticky_backend is not None:
+                backend = self._least_loaded(
+                    [b for b in backends if b is not sticky_backend])
+            elif sticky_backend is not None:
                 backend = sticky_backend
             elif config.request_kind == "chat":
                 backend = self._pick(backends)
@@ -4141,7 +4159,8 @@ class DynamicRouter:
                     f"instructions_chars={instructions_chars})"
                 )
             elif task_id:
-                hit_status = "hit" if sticky_backend is not None else "fresh"
+                hit_status = ("fresh" if sticky_backend is None
+                              else "hit" if backend is sticky_backend else "moved")
                 retry_note = "" if attempt == 0 else f" (retry {attempt})"
                 self.log.info(
                     f"Sticky chat/completions: task_id={task_id} {hit_status} → slot {backend.slot.slot_id} "
