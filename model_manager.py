@@ -1634,24 +1634,17 @@ class PriorityGate:
 
 
 def _engine_waiting_count(text: str, engine: str) -> int:
-    if engine == "vllm":
-        # Preserve the existing vLLM first-series behavior for other models.
-        for line in text.splitlines():
-            if line.startswith("vllm:num_requests_waiting"):
-                try:
-                    return int(float(line.rsplit(" ", 1)[1]))
-                except (ValueError, IndexError):
-                    return 0
-        return 0
-    metric = "sglang:num_queue_reqs"
+    """Requests queued in the engine, summed over every series of the exact
+    metric: vLLM-Omni reports one per stage, and a name that only starts with
+    the metric's (such as ``..._by_reason``) is another metric."""
+    metric = "vllm:num_requests_waiting" if engine == "vllm" else "sglang:num_queue_reqs"
     total = 0
     for line in text.splitlines():
-        name = line.split("{", 1)[0].split(" ", 1)[0]
-        if name != metric:
+        if line.split("{", 1)[0].split(" ", 1)[0] != metric:
             continue
         try:
             total += int(float(line.rsplit(" ", 1)[1]))
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, OverflowError):
             continue
     return total
 
