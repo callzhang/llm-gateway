@@ -281,6 +281,15 @@ class ModelSequenceLimitLauncherTests(unittest.TestCase):
                 self.assertRegex(launcher, r"\$\{VLLM_GPU_MEM_UTIL:\?")
                 self.assertNotRegex(launcher, r"\$\{VLLM_GPU_MEM_UTIL:-")
 
+    def test_drafter_launchers_do_not_record_a_reload_layout(self) -> None:
+        # vLLM 0.35's default keeps the MTP drafter's replaced layers on the GPU.
+        for launcher_name in ("run_qwen38_27b.sh",):
+            with self.subTest(launcher=launcher_name):
+                launcher = (
+                    Path(model_manager.SCRIPT_DIR) / launcher_name
+                ).read_text(encoding="utf-8")
+                self.assertIn("\nexport VLLM_RELOAD_MODE=layerwise\n", launcher)
+
     def test_chat_launchers_require_model_manager_sequence_limit(self) -> None:
         for launcher_name in ("run_qwen38_27b.sh", "run_qwen36_35b_heretic.sh"):
             with self.subTest(launcher=launcher_name):
