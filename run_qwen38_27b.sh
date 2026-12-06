@@ -119,6 +119,11 @@ fi
 : "${ENGINE_API_KEY:?set ENGINE_API_KEY in gateway.env}"
 export PYTHONPATH="$(cd "$(dirname "$0")" && pwd)/engine_plugins${PYTHONPATH:+:$PYTHONPATH}"
 
+# vLLM 0.35 forces compact JSON without any space, which measurably worsens
+# extraction answers; keep 0.29's form (see the script).
+export GATEWAY_JSON_SPACED_SEPARATORS=1
+python3 "$(cd "$(dirname "$0")" && pwd)/scripts/patch_vllm_json_separators.py" "$VLLM_BIN"
+
 exec "$VLLM_BIN" serve gittensor-model-hub/Qwen3.8-27B-NVFP4-RTX5090 \
   --host 127.0.0.1 \
   --port ${VLLM_PORT:-9010} \
