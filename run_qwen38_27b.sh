@@ -100,6 +100,25 @@ MAX_MODEL_LEN=${VLLM_MAX_MODEL_LEN:-131072}   # raised 65536→131072 2026-09-03
                                              # 1.94x full-length concurrency.
 MAX_NUM_SEQS=${VLLM_MAX_NUM_SEQS:?VLLM_MAX_NUM_SEQS is required}
 
+# Draft tokens per step.  Measured on vLLM 0.35 (2026-12-05, 8 and 32 real
+# extraction requests at concurrency 1 and 8; 120 requests for quality):
+#   tokens   c=1 tok/s   c=8 tok/s   KV tokens
+#     1        142         912        260,749
+#     2        180        1107        247,280
+#     3        203        1216        239,861
+#     4        235        1196        229,376
+# 3 answered the 120 samples with no errors and the same entity/edge counts as 1,
+# in 28% less time.  0.29 (the CN A100 region) was only ever measured at 1.
+# VLLM_MTP_TOKENS overrides.
+if [[ -z "${VLLM_MTP_TOKENS:-}" ]]; then
+  if "$(dirname "$VLLM_BIN")/python" -c 'import importlib.metadata as m, sys; v = m.version("vllm").split("."); sys.exit(0 if (int(v[0]), int(v[1])) >= (0, 35) else 1)' 2>/dev/null; then
+    VLLM_MTP_TOKENS=3
+  else
+    VLLM_MTP_TOKENS=1
+  fi
+fi
+MTP_TOKENS=$VLLM_MTP_TOKENS
+
 # vLLM needs BOTH --tool-call-parser and --enable-auto-tool-choice: with
 # the parser alone it rejects any request carrying tools.  Keep comments out
 # of the exec's line continuation below — a '#' line there ends the command
@@ -136,7 +155,7 @@ exec "$VLLM_BIN" serve gittensor-model-hub/Qwen3.8-27B-NVFP4-RTX5090 \
   --kv-cache-dtype fp8 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
-  --speculative-config '{"method":"mtp","num_speculative_tokens":1,"revision":"35fd99fb8434ef70ee61372df3face5174bed2c8"}' \
+  --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP_TOKENS},\"revision\":\"35fd99fb8434ef70ee61372df3face5174bed2c8\"}" \
   --structured-outputs-config '{"backend":"xgrammar","disable_any_whitespace":true}' \
   --reasoning-parser qwen3 \
   --tool-call-parser qwen3_coder \

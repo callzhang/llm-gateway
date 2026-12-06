@@ -290,6 +290,12 @@ class ModelSequenceLimitLauncherTests(unittest.TestCase):
                 ).read_text(encoding="utf-8")
                 self.assertIn("\nexport VLLM_RELOAD_MODE=layerwise\n", launcher)
 
+    def test_qwen38_draft_tokens_follow_the_engine_version(self) -> None:
+        launcher = (Path(model_manager.SCRIPT_DIR) / "run_qwen38_27b.sh").read_text(encoding="utf-8")
+        self.assertIn("num_speculative_tokens\\\":${MTP_TOKENS}", launcher)
+        self.assertIn("VLLM_MTP_TOKENS=3", launcher)
+        self.assertIn("VLLM_MTP_TOKENS=1", launcher)
+
     def test_chat_launchers_require_model_manager_sequence_limit(self) -> None:
         for launcher_name in ("run_qwen38_27b.sh", "run_qwen36_35b_heretic.sh"):
             with self.subTest(launcher=launcher_name):
