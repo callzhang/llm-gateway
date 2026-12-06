@@ -68,6 +68,12 @@ export CUDA_VISIBLE_DEVICES=${VLLM_CUDA_DEVICE:-1}
 # MTP speculative decoding re-enabled 2026-09-11 on vLLM 0.29.0, which carries
 # the fix for vllm#34650 (spec decode desyncing xgrammar at the reasoning
 # boundary) — the bug that forced 490a648 to disable it on 0.25.1.
+# vLLM 0.35 by default records a checkpoint layout for runtime weight updates,
+# which keeps the MTP drafter's replaced embedding and lm_head alive on the GPU
+# (+3.0 GiB, measured 2026-12-05: weights 19.68 -> 16.65 GiB, KV +73k tokens).
+# We never update weights in place.  0.29 only warns about the unknown name.
+export VLLM_RELOAD_MODE=layerwise
+
 export CUDA_HOME=${MODEL_CUDA_HOME:-/usr/local/cuda}
 export PATH="$CUDA_HOME/bin:$PATH"
 export PYTHONNOUSERSITE=1
@@ -112,6 +118,11 @@ fi
 # The engine accepts only model_manager's key, read from the environment (engine_plugins/require_api_key.py).
 : "${ENGINE_API_KEY:?set ENGINE_API_KEY in gateway.env}"
 export PYTHONPATH="$(cd "$(dirname "$0")" && pwd)/engine_plugins${PYTHONPATH:+:$PYTHONPATH}"
+
+# vLLM 0.35 forces compact JSON without any space, which measurably worsens
+# extraction answers; keep 0.29's form (see the script).
+export GATEWAY_JSON_SPACED_SEPARATORS=1
+python3 "$(cd "$(dirname "$0")" && pwd)/scripts/patch_vllm_json_separators.py" "$VLLM_BIN"
 
 exec "$VLLM_BIN" serve gittensor-model-hub/Qwen3.8-27B-NVFP4-RTX5090 \
   --host 127.0.0.1 \
