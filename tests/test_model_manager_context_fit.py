@@ -104,6 +104,31 @@ class ContextFitInRouterTests(RouterHarness):
         tokens = StubTokenizer().apply_chat_template(sent["messages"])["input_ids"].__len__()
         self.assertLessEqual(tokens + sent["max_tokens"], CTX)
 
+    async def test_preserving_context_rejects_an_oversized_summary_transcript(self):
+        payload = {"model": MODEL, "max_tokens": 3000, "gateway_preserve_context": True, "messages": [
+            {"role": "system", "content": "Summarize accurately."},
+            {"role": "user", "content": "Earlier transcript: " + "x" * CTX},
+            {"role": "user", "content": "Summarize the previous conversation."},
+        ]}
+        response = await self.client.post("/v1/chat/completions", json=payload)
+        self.assertEqual(400, response.status)
+        self.assertEqual("context_length_exceeded", (await response.json())["error"]["code"])
+        self.assertEqual([], self.forwarded)
+
+    async def test_preserving_context_caps_output_without_discarding_the_checkpoint(self):
+        messages = [
+            {"role": "user", "content": "<conversation-checkpoint>" + "x" * 7900},
+            {"role": "user", "content": "Continue the work."},
+        ]
+        payload = {"model": MODEL, "messages": messages, "max_tokens": 3000, "gateway_preserve_context": True}
+        response = await self.client.post("/v1/chat/completions", json=payload)
+        self.assertEqual(200, response.status)
+        sent = json.loads(self.forwarded[0])
+        self.assertNotIn("gateway_preserve_context", sent)
+        self.assertEqual(messages, sent["messages"])
+        tokens = StubTokenizer().apply_chat_template(messages)["input_ids"].__len__()
+        self.assertEqual(CTX - 512 - tokens, sent["max_tokens"])
+
     async def test_the_sticky_key_is_taken_from_the_untrimmed_messages(self):
         """Dropping the oldest turns changes the first user message, which the
         sticky key hashes; the key must come from what the client sent."""

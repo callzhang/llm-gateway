@@ -53,7 +53,7 @@ from aiohttp import web
 from asr_adapter import service as asr_service
 from asr_adapter.cpu_pool import CpuAsrWorker, CpuWorkerError
 from asr_adapter.engine import EngineError, pcm16_wav
-from context_fit import ContextFitter, normalize_text_parts
+from context_fit import ContextFitter, ContextWindowExceeded, normalize_text_parts
 from image_fit import ImageTooLarge, fit_images, has_images, has_video_or_audio, unsafe_image_url
 
 # ── Configuration ──────────────────────────────────────────────────────────────
@@ -3988,6 +3988,7 @@ class DynamicRouter:
             return invalid
         if config.request_kind == "transcription":
             return await self._handle_transcription(request, body, model_name)
+        preserve_context = parsed_body.pop("gateway_preserve_context", False) is True
         # The engine gets what was checked, not the client's bytes (repeated keys),
         # with text-like parts in the one form the count and every engine read.
         normalize_text_parts(parsed_body)
@@ -4141,7 +4142,15 @@ class DynamicRouter:
         # conversation to another slot and lose its prefix cache.
         if config.request_kind == "chat" and isinstance(parsed_body, dict):
             try:
-                fitted = await self.context_fitter.fit(parsed_body, model_name, config.max_image_pixels)
+                fitted = await self.context_fitter.fit(
+                    parsed_body, model_name, config.max_image_pixels,
+                    preserve_context=preserve_context,
+                )
+            except ContextWindowExceeded as exc:
+                return web.json_response({"error": {
+                    "message": str(exc), "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                }}, status=400)
             except jinja2.exceptions.TemplateError as exc:
                 # The model's template cannot render it (an audio or video part,
                 # say).  No engine gets it, and none is started for it.

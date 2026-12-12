@@ -38,8 +38,15 @@ FAKE_UPSTREAM = textwrap.dedent(
 
     async def chat(request):
         body = await request.json()
+        body["_fixture_overflow_header"] = request.headers.get("X-Gateway-Overflow")
         with open(sys.argv[2], "a") as f:
             f.write(json.dumps(body) + "\\n")
+        if body.get("gateway_preserve_context") and any(
+                message.get("content") == "overflow fixture" for message in body["messages"]):
+            return web.json_response({"error": {
+                "message": "This model's maximum context length is 81920 tokens.",
+                "type": "invalid_request_error", "code": "context_length_exceeded",
+            }}, status=400)
         await asyncio.sleep(float(sys.argv[3]))
         model, now = body["model"], int(time.time())
         if not body.get("stream"):
@@ -82,12 +89,13 @@ def wait_until_up(port: int, path: str, deadline: float) -> None:
     raise RuntimeError(f"nothing answered on :{port}{path}")
 
 
-def post(port: int, path: str, payload: dict) -> list[tuple[float, bytes]]:
+def post(port: int, path: str, payload: dict, headers: dict | None = None) -> list[tuple[float, bytes]]:
     """POST and return (seconds since sending, bytes) for the headers and every read."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     started = time.monotonic()
     conn.request("POST", path, body=json.dumps(payload),
-                 headers={"Authorization": f"Bearer {MASTER_KEY}", "Content-Type": "application/json"})
+                 headers={"Authorization": f"Bearer {MASTER_KEY}", "Content-Type": "application/json",
+                          **(headers or {})})
     response = conn.getresponse()
     events = [(time.monotonic() - started, f"HTTP {response.status}".encode())]
     while chunk := response.read1(65536):
@@ -126,6 +134,7 @@ class LiteLLMProxyStreamTests(unittest.TestCase):
             "model_list": [{"model_name": "qwen3.8-27b", "litellm_params": {
                 "model": "custom_openai/qwen3.8-27b", "api_base": f"http://127.0.0.1:{upstream_port}/v1",
                 "api_key": "x", "allowed_openai_params": ["reasoning_effort"],
+                "extra_headers": {"x-gateway-overflow": "1"},
                 "additional_drop_params": deployment.get("additional_drop_params", [])},
                 "model_info": {"reasoning_effort": entry["model_info"]["reasoning_effort"]}}],
             "router_settings": {"num_retries": 0, "disable_cooldowns": True},
@@ -198,6 +207,28 @@ class LiteLLMProxyStreamTests(unittest.TestCase):
         self.assertNotIn("client_metadata", self.last_body())
         self.assertEqual("medium", self.last_body()["reasoning_effort"])
 
+    def test_opencode_requests_transport_the_preserve_context_flag(self) -> None:
+        for path, body in (
+            ("/v1/responses", {"input": "keep the checkpoint"}),
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "keep the checkpoint"}]}),
+        ):
+            with self.subTest(path=path):
+                events = post(self.proxy_port, path, {"model": "qwen3.8-27b", **body},
+                              headers={"X-OpenCode-Client": "desktop"})
+                self.assertEqual(b"HTTP 200", events[0][1])
+                forwarded = self.last_body()
+                self.assertEqual("1", forwarded["_fixture_overflow_header"])
+                self.assertIs(forwarded.get("gateway_preserve_context"), True)
+
+    def test_opencode_gets_the_context_overflow_before_the_stream_starts(self) -> None:
+        events = post(self.proxy_port, "/v1/responses", {
+            "model": "qwen3.8-27b", "input": "overflow fixture", "stream": True,
+        }, headers={"X-OpenCode-Client": "desktop"})
+        self.assertEqual(b"HTTP 400", events[0][1])
+        error = json.loads(b"".join(chunk for _, chunk in events[1:]))["error"]
+        self.assertIn("maximum context length", error["message"])
+        self.assertIn("context_length_exceeded", (error.get("code"), error.get("type")), error)
+
     def test_streaming_chat_gets_headers_and_pings_before_the_first_token(self) -> None:
         events = post(self.proxy_port, "/v1/chat/completions", {
             "model": "qwen3.8-27b", "stream": True, "messages": [{"role": "user", "content": "hi"}],
@@ -243,6 +274,7 @@ class LiteLLMProxyStreamTests(unittest.TestCase):
         self.assertGreaterEqual(header_at, UPSTREAM_DELAY - 0.2)
         self.assertNotIn(b": ping", b"".join(chunk for _, chunk in events[1:]))
         self.assertNotIn("priority", self.last_body())
+        self.assertNotIn("gateway_preserve_context", self.last_body())
 
 
 if __name__ == "__main__":

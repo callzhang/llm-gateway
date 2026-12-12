@@ -184,6 +184,7 @@ litellm_settings:
   # LiteLLM has appended previous_response_id history, so model_manager (the
   # next hop) does it — see context_fit.py.
   callbacks:
+    - opencode_context_hook.opencode_context_hook
     # Reject previous_response_id with no stored history instead of letting
     # LiteLLM silently run the request without it.
     - previous_response_hook.previous_response_history_hook

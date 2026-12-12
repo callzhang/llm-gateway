@@ -137,6 +137,7 @@ litellm_settings:
   budget_exceeded_status_code: 429
   set_verbose: false
   callbacks:
+    - opencode_context_hook.opencode_context_hook
     - previous_response_hook.previous_response_history_hook
     - reasoning_effort_hook.reasoning_effort_hook
 

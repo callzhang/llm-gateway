@@ -118,6 +118,15 @@ included). With *R* = window − input −
 512 safety margin, *requested* = the caller's output cap (or `litellm_params.max_tokens`) and
 *F* = requested / 1.1:
 
+OpenCode owns conversation compaction for CoSens App. On Chat Completions and Responses requests
+with `X-OpenCode-Client`, LiteLLM passes a context preservation flag to model_manager. The model
+receives the full history, including the transcript sent for summarization and the checkpoint
+sent on later turns. The gateway caps output at *R* and returns HTTP 400 with
+`context_length_exceeded` if *R* falls below the smaller of *requested* and 1024. OpenCode can
+then compact and retry with a smaller request.
+
+The following policy applies to requests without the context preservation flag.
+
 | Situation | Action |
 |---|---|
 | R ≥ requested | untouched |

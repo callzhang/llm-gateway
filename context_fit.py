@@ -7,7 +7,10 @@ final prompt: LiteLLM's Responses bridge appends the stored previous_response_id
 history after its pre-call hooks, so a hook can count that history but never trim
 it, whereas the chat/completions body that arrives here already contains it.
 
-Policy, with R = context_window - input_tokens - SAFETY_MARGIN (room left for
+For callers that own compaction, preserve input and cap output at the remaining
+room. Return an explicit overflow if there is too little room to answer.
+
+Default policy, with R = context_window - input_tokens - SAFETY_MARGIN (room left for
 the answer) and F = requested_output / OUTPUT_TOLERANCE (the least room we
 accept without touching the input):
 
@@ -93,7 +96,7 @@ _DEFAULT_OUT = 4096
 # Reserve for what this count does not see (the engine's own template differences).
 _SAFETY_MARGIN = 512
 
-# Below this many output tokens an answer is not worth keeping history for.
+# Minimum useful output budget when fitting a request that asks for at least this much.
 _MIN_OUTPUT = 1024
 
 # A shorter answer is accepted without trimming input when the cap loses at
@@ -123,6 +126,10 @@ _DEFAULT_TOOL_CAP_TOKENS = 2000
 _THINK_END = "</think>"
 _FIXED_ROLES = ("system", "developer")
 _OUTPUT_KEYS = ("max_tokens", "max_completion_tokens")
+
+
+class ContextWindowExceeded(ValueError):
+    """The request cannot fit without losing caller-managed context."""
 
 
 class ModelLimits(NamedTuple):
@@ -480,7 +487,10 @@ class ContextFitter:
         logger.info("context_fit: limits for %s", {k: v.context_window for k, v in limits.items()})
         return cls(limits)
 
-    async def fit(self, body: dict, model_name: str, image_max_pixels: int | None = None) -> bool:
+    async def fit(
+        self, body: dict, model_name: str, image_max_pixels: int | None = None, *,
+        preserve_context: bool = False,
+    ) -> bool:
         """Apply the module-docstring policy to a parsed chat/completions body in
         place; True if it changed.  image_max_pixels is the engine's cap on one
         image, None for the processor's own.  Tokenizing and rendering the chat template is
@@ -503,10 +513,14 @@ class ContextFitter:
         if limits is None:
             return injected
         changed = await asyncio.to_thread(
-            self._fit, body, model_name, limits, image_max_pixels or PROCESSOR_MAX_PIXELS)
+            self._fit, body, model_name, limits, image_max_pixels or PROCESSOR_MAX_PIXELS,
+            preserve_context)
         return changed or injected
 
-    def _fit(self, data: dict, model: str, limits: ModelLimits, image_max_pixels: int) -> bool:
+    def _fit(
+        self, data: dict, model: str, limits: ModelLimits, image_max_pixels: int,
+        preserve_context: bool,
+    ) -> bool:
         tools = data.get("tools") or None
         messages = data["messages"]
         sizes: dict = {}   # image URL -> tokens; count() runs many times over the same images
@@ -525,9 +539,16 @@ class ContextFitter:
 
         input_tokens = count(messages)
         room = ctx - input_tokens - _SAFETY_MARGIN
+        minimum_output = min(requested, _MIN_OUTPUT)
+        if preserve_context and room < minimum_output:
+            raise ContextWindowExceeded(
+                f"This model's maximum context length is {ctx} tokens. "
+                f"Input uses {input_tokens} tokens and leaves less than {minimum_output} "
+                "tokens for output. Compact the context and retry."
+            )
         changed = False
 
-        if room < floor:
+        if not preserve_context and room < floor:
             for name, step in (
                 ("thinking", _strip_thinking),
                 ("near-duplicates", _dedup_similar),
@@ -546,7 +567,7 @@ class ContextFitter:
                 if room >= floor:
                     break
 
-        if room < floor:
+        if not preserve_context and room < floor:
             turns = _split_turns(messages)
             for target in (floor, min(_MIN_OUTPUT, floor)):
                 if room >= target:
